@@ -168,10 +168,16 @@ func StripIdentityHeaders(cfg *authn.AuthnHeaderConfig, handler http.HandlerFunc
 		req.Header.Del("x-remote-user")
 		req.Header.Del("x-remote-groups")
 
-		// Strip any custom names configured for this deployment.
+		// Strip any custom names configured for this deployment, but never
+		// the Authorization header: bearer-token authentication reads it
+		// after this filter, and stripping it would reject every request.
 		if cfg != nil && cfg.Enabled {
-			req.Header.Del(cfg.UserFieldName)
-			req.Header.Del(cfg.GroupsFieldName)
+			for _, name := range []string{cfg.UserFieldName, cfg.GroupsFieldName} {
+				if strings.EqualFold(name, "Authorization") {
+					continue
+				}
+				req.Header.Del(name)
+			}
 		}
 
 		handler(w, req)

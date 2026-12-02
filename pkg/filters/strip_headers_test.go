@@ -117,3 +117,26 @@ func TestStripIdentityHeaders(t *testing.T) {
 		})
 	}
 }
+
+func TestStripIdentityHeadersPreservesAuthorization(t *testing.T) {
+	// Even if misconfigured to use Authorization as an identity header,
+	// the bearer token must survive for authentication.
+	cfg := &authn.AuthnHeaderConfig{
+		Enabled:       true,
+		UserFieldName: "Authorization",
+	}
+	handler := StripIdentityHeaders(cfg, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			t.Error("Authorization header was stripped; bearer-token auth would fail")
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	req := httptest.NewRequest("GET", "/test", nil)
+	req.Header.Set("Authorization", "Bearer abc123")
+	req.Header.Set("X-Remote-User", "should-be-stripped")
+	rec := httptest.NewRecorder()
+	handler(rec, req)
+	if req.Header.Get("X-Remote-User") != "" {
+		t.Error("X-Remote-User should be stripped")
+	}
+}
