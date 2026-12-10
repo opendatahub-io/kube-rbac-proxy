@@ -17,8 +17,13 @@ limitations under the License.
 package authn
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"k8s.io/apiserver/pkg/authentication/authenticator"
+	"k8s.io/apiserver/pkg/authentication/user"
 )
 
 func TestValidateOIDCIdentities(t *testing.T) {
@@ -98,4 +103,77 @@ func TestValidateOIDCIdentities(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAuthenticateRequestRejectsSystemIdentity(t *testing.T) {
+	// A stub that always authenticates with a given identity, simulating
+	// an IdP that reports system: identities.
+	stubAuthn := &stubRequestAuthenticator{
+		user: &user.DefaultInfo{
+			Name:   "system:admin",
+			Groups: []string{"system:masters"},
+		},
+	}
+	authn := &OIDCAuthenticator{
+		requestAuthenticator: stubAuthn,
+		usernamePrefix:       "",
+		groupsPrefix:         "",
+	}
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	res, ok, err := authn.AuthenticateRequest(req)
+	if err == nil {
+		t.Fatal("expected error for system: identity with empty prefix")
+	}
+	if ok {
+		t.Fatal("expected ok=false for rejected identity")
+	}
+	if res != nil {
+		t.Fatal("expected nil response for rejected identity")
+	}
+	if !strings.Contains(err.Error(), "system:") {
+		t.Errorf("error should mention system:, got: %v", err)
+	}
+}
+
+func TestAuthenticateRequestAllowsSystemIdentityWithPrefix(t *testing.T) {
+	stubAuthn := &stubRequestAuthenticator{
+		user: &user.DefaultInfo{
+			Name:   "oidc:system:admin",
+			Groups: []string{"oidc:system:masters"},
+		},
+	}
+	authn := &OIDCAuthenticator{
+		requestAuthenticator: stubAuthn,
+		usernamePrefix:       "oidc:",
+		groupsPrefix:         "oidc:",
+	}
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	res, ok, err := authn.AuthenticateRequest(req)
+	if err != nil {
+		t.Fatalf("expected no error with prefix set, got: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected ok=true for prefixed identity")
+	}
+	if res == nil || res.User == nil {
+		t.Fatal("expected non-nil response with user")
+	}
+}
+
+// stubRequestAuthenticator implements authenticator.Request for testing.
+type stubRequestAuthenticator struct {
+	user *user.DefaultInfo
+	err  error
+}
+
+func (s *stubRequestAuthenticator) AuthenticateRequest(req *http.Request) (*authenticator.Response, bool, error) {
+	if s.err != nil {
+		return nil, false, s.err
+	}
+	if s.user == nil {
+		return nil, false, nil
+	}
+	return &authenticator.Response{User: s.user}, true, nil
 }
