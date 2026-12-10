@@ -17,6 +17,7 @@ limitations under the License.
 package authn
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -176,4 +177,110 @@ func (s *stubRequestAuthenticator) AuthenticateRequest(req *http.Request) (*auth
 		return nil, false, nil
 	}
 	return &authenticator.Response{User: s.user}, true, nil
+}
+
+func TestAuthenticateRequestGroupOnlyRejection(t *testing.T) {
+	// Username is normal but a group starts with system:. The group check
+	// must reject the request even though the username passed.
+	stubAuthn := &stubRequestAuthenticator{
+		user: &user.DefaultInfo{
+			Name:   "alice@example.com",
+			Groups: []string{"devs", "system:masters"},
+		},
+	}
+	authn := &OIDCAuthenticator{
+		requestAuthenticator: stubAuthn,
+		usernamePrefix:       "",
+		groupsPrefix:         "",
+	}
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	res, ok, err := authn.AuthenticateRequest(req)
+	if err == nil {
+		t.Fatal("expected error for system: group with empty groups prefix")
+	}
+	if ok {
+		t.Fatal("expected ok=false for rejected identity")
+	}
+	if res != nil {
+		t.Fatal("expected nil response for rejected identity")
+	}
+	if !strings.Contains(err.Error(), "system:masters") {
+		t.Errorf("error should mention the offending group, got: %v", err)
+	}
+}
+
+func TestAuthenticateRequestNormalUserPassesThrough(t *testing.T) {
+	stubAuthn := &stubRequestAuthenticator{
+		user: &user.DefaultInfo{
+			Name:   "alice@example.com",
+			Groups: []string{"devs"},
+		},
+	}
+	authn := &OIDCAuthenticator{
+		requestAuthenticator: stubAuthn,
+		usernamePrefix:       "",
+		groupsPrefix:         "",
+	}
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	res, ok, err := authn.AuthenticateRequest(req)
+	if err != nil {
+		t.Fatalf("expected no error for normal identity, got: %v", err)
+	}
+	if !ok {
+		t.Fatal("expected ok=true for normal identity")
+	}
+	if res == nil || res.User == nil {
+		t.Fatal("expected non-nil response with user")
+	}
+	if res.User.GetName() != "alice@example.com" {
+		t.Errorf("expected alice@example.com, got %q", res.User.GetName())
+	}
+}
+
+func TestAuthenticateRequestUnderlyingErrorPreserved(t *testing.T) {
+	underlying := fmt.Errorf("token expired")
+	stubAuthn := &stubRequestAuthenticator{err: underlying}
+	authn := &OIDCAuthenticator{
+		requestAuthenticator: stubAuthn,
+		usernamePrefix:       "",
+		groupsPrefix:         "",
+	}
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	_, ok, err := authn.AuthenticateRequest(req)
+	if err == nil {
+		t.Fatal("expected underlying error to be preserved")
+	}
+	if !strings.Contains(err.Error(), "token expired") {
+		t.Errorf("expected underlying error, got: %v", err)
+	}
+	if ok {
+		t.Fatal("expected ok=false for error result")
+	}
+}
+
+func TestAuthenticateRequestUnderlyingNotOKPreserved(t *testing.T) {
+	// Underlying authenticator returns (nil, false, nil) — not authenticated,
+	// no error. The wrapper must preserve this without calling the validator
+	// (which would panic on a nil user).
+	stubAuthn := &stubRequestAuthenticator{user: nil}
+	authn := &OIDCAuthenticator{
+		requestAuthenticator: stubAuthn,
+		usernamePrefix:       "",
+		groupsPrefix:         "",
+	}
+
+	req := httptest.NewRequest("GET", "/test", nil)
+	res, ok, err := authn.AuthenticateRequest(req)
+	if err != nil {
+		t.Fatalf("expected no error for not-authenticated result, got: %v", err)
+	}
+	if ok {
+		t.Fatal("expected ok=false for not-authenticated result")
+	}
+	if res != nil {
+		t.Fatal("expected nil response for not-authenticated result")
+	}
 }
