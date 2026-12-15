@@ -142,6 +142,11 @@ func (cfg *Config) prepareEndpointPatterns() {
 		return
 	}
 	for endpointIndex := range cfg.Endpoints {
+		// Normalize the pattern with path.Clean so both sides use the same
+		// canonical form. Without this, a trailing slash in the configured
+		// path (e.g. /api/v1/jobs/) produces more segments than the cleaned
+		// request path, so the endpoint silently never matches.
+		cfg.Endpoints[endpointIndex].Path = path.Clean(cfg.Endpoints[endpointIndex].Path)
 		cfg.Endpoints[endpointIndex].PathParts = strings.Split(cfg.Endpoints[endpointIndex].Path, "/")
 	}
 }
@@ -380,17 +385,23 @@ func attributesFromEndpointResourceRules(userInfo user.Info, request *http.Reque
 		templateData := TemplateData{FromMethod: HTTPToKubeVerb(request.Method), PathParams: pathParams}
 
 		if rule.Rewrites.ByHTTPHeader != nil && rule.Rewrites.ByHTTPHeader.Name != "" {
-			headerValue := request.Header.Get(rule.Rewrites.ByHTTPHeader.Name)
-			if headerValue == "" {
+			headerValues := request.Header.Values(rule.Rewrites.ByHTTPHeader.Name)
+			if len(headerValues) == 0 {
 				return nil, fmt.Errorf("required header %q is missing", rule.Rewrites.ByHTTPHeader.Name)
 			}
-			templateData.FromHeader = headerValue
+			if len(headerValues) > 1 {
+				return nil, fmt.Errorf("header %q has %d values; repeated rewrite headers are not allowed", rule.Rewrites.ByHTTPHeader.Name, len(headerValues))
+			}
+			templateData.FromHeader = headerValues[0]
 		}
 		queryParamName := rewriteQueryParamName(&rule.Rewrites)
 		if queryParamName != "" {
 			queryValues, ok := request.URL.Query()[queryParamName]
 			if !ok || len(queryValues) == 0 {
 				return nil, fmt.Errorf("required query parameter %q is missing", queryParamName)
+			}
+			if len(queryValues) > 1 {
+				return nil, fmt.Errorf("query parameter %q has %d values; repeated rewrite parameters are not allowed", queryParamName, len(queryValues))
 			}
 			templateData.FromQueryString = queryValues[0]
 		}
