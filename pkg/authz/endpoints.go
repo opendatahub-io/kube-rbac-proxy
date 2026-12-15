@@ -79,6 +79,7 @@ import (
 	"fmt"
 	"net/http"
 	"path"
+	"reflect"
 	"strings"
 	"text/template"
 
@@ -142,15 +143,25 @@ func (cfg *Config) prepareEndpointPatterns() {
 		return
 	}
 	for endpointIndex := range cfg.Endpoints {
-		cfg.Endpoints[endpointIndex].PathParts = strings.Split(cfg.Endpoints[endpointIndex].Path, "/")
+		cfg.Endpoints[endpointIndex].PathParts = strings.Split(cleanEndpointPath(cfg.Endpoints[endpointIndex].Path), "/")
 	}
 }
 
+// cleanEndpointPath normalizes pattern and request paths into the same
+// canonical form (leading slash prepended, then path.Clean) so they compare
+// in one space.
+func cleanEndpointPath(p string) string {
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return path.Clean(p)
+}
+
 // MatchEndpoint reports whether requestPath matches the configured endpoint pattern.
-// requestPath is cleaned with path.Clean (collapse duplicate slashes, ".", "..", trailing slash)
-// before splitting. Matching is exact by segment count against endpoint.Path (after PrepareEndpoints).
-// A named capture segment such as "{tenant}" or a wildcard "*" matches exactly one request
-// segment; neither matches zero or multiple trailing segments.
+// Both sides are normalized with cleanEndpointPath; matching is exact by segment count
+// against the endpoint pattern (after PrepareEndpoints). A named capture segment such as
+// "{tenant}" or a wildcard "*" matches exactly one request segment; neither matches zero
+// or multiple trailing segments.
 func MatchEndpoint(requestPath string, endpoint Endpoint) bool {
 	return matchEndpoint(requestPath, endpoint)
 }
@@ -160,10 +171,7 @@ func matchEndpoint(requestPath string, endpoint Endpoint) bool {
 	if len(patternParts) == 0 {
 		return false
 	}
-	if requestPath == "" {
-		requestPath = "/"
-	}
-	requestPath = path.Clean(requestPath)
+	requestPath = cleanEndpointPath(requestPath)
 	endpointParts := strings.Split(requestPath, "/")
 	if len(endpointParts) != len(patternParts) {
 		return false
@@ -189,7 +197,7 @@ func matchEndpoint(requestPath string, endpoint Endpoint) bool {
 // confirmed to match the endpoint pattern via matchEndpoint. A segment such as {tenant}
 // captures one request segment under the key "tenant". The legacy "*" segment is not captured.
 func extractPathCaptures(requestPath string, endpoint Endpoint) map[string]string {
-	requestPath = path.Clean(requestPath)
+	requestPath = cleanEndpointPath(requestPath)
 	endpointParts := strings.Split(requestPath, "/")
 	captured := map[string]string{}
 	for segmentIndex, patternSegment := range endpoint.PathParts {
@@ -234,9 +242,23 @@ func ValidateAuthorizationConfig(cfg *Config) error {
 	if cfg == nil {
 		return nil
 	}
+	normalizedPaths := map[string]int{}
 	for endpointIndex, endpoint := range cfg.Endpoints {
 		if strings.TrimSpace(endpoint.Path) == "" {
 			return fmt.Errorf("authorization.endpoints[%d]: path must be non-empty", endpointIndex)
+		}
+		normalized := cleanEndpointPath(endpoint.Path)
+		if previousIndex, exists := normalizedPaths[normalized]; exists {
+			// Identical-rule duplicates are harmless redundancy; different rules
+			// would silently flip which entry matches.
+			if !reflect.DeepEqual(endpoint.Mappings, cfg.Endpoints[previousIndex].Mappings) {
+				return fmt.Errorf(
+					"authorization.endpoints[%d] (path %q): normalizes to the same path %q as authorization.endpoints[%d] (path %q) with different rules; only the first entry would ever match",
+					endpointIndex, endpoint.Path, normalized, previousIndex, cfg.Endpoints[previousIndex].Path,
+				)
+			}
+		} else {
+			normalizedPaths[normalized] = endpointIndex
 		}
 		if len(endpoint.Mappings) == 0 {
 			return fmt.Errorf("authorization.endpoints[%d] (path %q): mappings must contain at least one entry", endpointIndex, endpoint.Path)
@@ -377,76 +399,116 @@ func EndpointAttributesFromRequest(userInfo user.Info, request *http.Request, cf
 func attributesFromEndpointResourceRules(userInfo user.Info, request *http.Request, rules []EndpointResourceRule, pathParams map[string]string) ([]authorizer.Attributes, error) {
 	var attrsOut []authorizer.Attributes
 	for _, rule := range rules {
-		templateData := TemplateData{FromMethod: HTTPToKubeVerb(request.Method), PathParams: pathParams}
+		headerValues, err := endpointRewriteHeaderValues(request, &rule.Rewrites)
+		if err != nil {
+			return nil, err
+		}
+		queryValues, err := endpointRewriteQueryValues(request, &rule.Rewrites)
+		if err != nil {
+			return nil, err
+		}
+		// The reverse proxy forwards every repeated header/query value to the
+		// upstream untouched, so authorization must cover every value: one
+		// record per rewrite value (cartesian when a rule combines header
+		// and query rewrites).
+		for _, headerValue := range headerValues {
+			for _, queryValue := range queryValues {
+				templateData := TemplateData{
+					FromMethod:      HTTPToKubeVerb(request.Method),
+					PathParams:      pathParams,
+					FromHeader:      headerValue,
+					FromQueryString: queryValue,
+				}
+				if templateData.FromHeader != "" {
+					templateData.Value = templateData.FromHeader
+				} else {
+					templateData.Value = templateData.FromQueryString
+				}
 
-		if rule.Rewrites.ByHTTPHeader != nil && rule.Rewrites.ByHTTPHeader.Name != "" {
-			headerValue := request.Header.Get(rule.Rewrites.ByHTTPHeader.Name)
-			if headerValue == "" {
-				return nil, fmt.Errorf("required header %q is missing", rule.Rewrites.ByHTTPHeader.Name)
+				attr, err := buildEndpointResourceAttributes(userInfo, rule.ResourceAttributes, templateData)
+				if err != nil {
+					return nil, err
+				}
+				attrsOut = append(attrsOut, attr)
 			}
-			templateData.FromHeader = headerValue
 		}
-		queryParamName := rewriteQueryParamName(&rule.Rewrites)
-		if queryParamName != "" {
-			queryValues, ok := request.URL.Query()[queryParamName]
-			if !ok || len(queryValues) == 0 {
-				return nil, fmt.Errorf("required query parameter %q is missing", queryParamName)
-			}
-			templateData.FromQueryString = queryValues[0]
-		}
-		if templateData.FromHeader != "" {
-			templateData.Value = templateData.FromHeader
-		} else if templateData.FromQueryString != "" {
-			templateData.Value = templateData.FromQueryString
-		}
-
-		resAttrs := rule.ResourceAttributes
-		verb, err := expandEndpointResourceField("verb", resAttrs.Verb, templateData)
-		if err != nil {
-			return nil, err
-		}
-		if verb == "" {
-			verb = templateData.FromMethod
-		}
-
-		namespace, err := expandEndpointResourceField("namespace", resAttrs.Namespace, templateData)
-		if err != nil {
-			return nil, err
-		}
-		apiGroup, err := expandEndpointResourceField("apiGroup", resAttrs.APIGroup, templateData)
-		if err != nil {
-			return nil, err
-		}
-		apiVersion, err := expandEndpointResourceField("apiVersion", resAttrs.APIVersion, templateData)
-		if err != nil {
-			return nil, err
-		}
-		resource, err := expandEndpointResourceField("resource", resAttrs.Resource, templateData)
-		if err != nil {
-			return nil, err
-		}
-		subresource, err := expandEndpointResourceField("subresource", resAttrs.Subresource, templateData)
-		if err != nil {
-			return nil, err
-		}
-		name, err := expandEndpointResourceField("name", resAttrs.Name, templateData)
-		if err != nil {
-			return nil, err
-		}
-
-		attrsOut = append(attrsOut, authorizer.AttributesRecord{
-			User:            userInfo,
-			Verb:            verb,
-			Namespace:       namespace,
-			APIGroup:        apiGroup,
-			APIVersion:      apiVersion,
-			Resource:        resource,
-			Subresource:     subresource,
-			Name:            name,
-			ResourceRequest: true,
-		})
 	}
 	return attrsOut, nil
+}
+
+// endpointRewriteHeaderValues returns all rewrite-header values; a single
+// empty value when the rule has no header rewrite.
+func endpointRewriteHeaderValues(request *http.Request, rewrites *SubjectAccessReviewRewrites) ([]string, error) {
+	if rewrites == nil || rewrites.ByHTTPHeader == nil || rewrites.ByHTTPHeader.Name == "" {
+		return []string{""}, nil
+	}
+	name := rewrites.ByHTTPHeader.Name
+	values := request.Header.Values(name)
+	if len(values) == 0 || values[0] == "" {
+		return nil, fmt.Errorf("required header %q is missing", name)
+	}
+	return values, nil
+}
+
+// endpointRewriteQueryValues returns all rewrite-query values; a single
+// empty value when the rule has no query rewrite.
+func endpointRewriteQueryValues(request *http.Request, rewrites *SubjectAccessReviewRewrites) ([]string, error) {
+	name := rewriteQueryParamName(rewrites)
+	if name == "" {
+		return []string{""}, nil
+	}
+	values, ok := request.URL.Query()[name]
+	if !ok || len(values) == 0 {
+		return nil, fmt.Errorf("required query parameter %q is missing", name)
+	}
+	return values, nil
+}
+
+func buildEndpointResourceAttributes(userInfo user.Info, resAttrs ResourceAttributes, templateData TemplateData) (authorizer.Attributes, error) {
+	verb, err := expandEndpointResourceField("verb", resAttrs.Verb, templateData)
+	if err != nil {
+		return nil, err
+	}
+	if verb == "" {
+		verb = templateData.FromMethod
+	}
+
+	namespace, err := expandEndpointResourceField("namespace", resAttrs.Namespace, templateData)
+	if err != nil {
+		return nil, err
+	}
+	apiGroup, err := expandEndpointResourceField("apiGroup", resAttrs.APIGroup, templateData)
+	if err != nil {
+		return nil, err
+	}
+	apiVersion, err := expandEndpointResourceField("apiVersion", resAttrs.APIVersion, templateData)
+	if err != nil {
+		return nil, err
+	}
+	resource, err := expandEndpointResourceField("resource", resAttrs.Resource, templateData)
+	if err != nil {
+		return nil, err
+	}
+	subresource, err := expandEndpointResourceField("subresource", resAttrs.Subresource, templateData)
+	if err != nil {
+		return nil, err
+	}
+	name, err := expandEndpointResourceField("name", resAttrs.Name, templateData)
+	if err != nil {
+		return nil, err
+	}
+
+	return authorizer.AttributesRecord{
+		User:            userInfo,
+		Verb:            verb,
+		Namespace:       namespace,
+		APIGroup:        apiGroup,
+		APIVersion:      apiVersion,
+		Resource:        resource,
+		Subresource:     subresource,
+		Name:            name,
+		ResourceRequest: true,
+	}, nil
 }
 
 func rewriteQueryParamName(rewrites *SubjectAccessReviewRewrites) string {
