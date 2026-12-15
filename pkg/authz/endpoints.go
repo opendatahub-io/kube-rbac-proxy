@@ -396,6 +396,18 @@ func EndpointAttributesFromRequest(userInfo user.Info, request *http.Request, cf
 	return nil, false, nil
 }
 
+// maxEndpointAuthorizationRecords caps how many SubjectAccessReview records
+// one request may produce; each record costs one SAR webhook call to the API
+// server. Legitimate configs use one rewrite source per rule with single-digit
+// repeated values, and even a rule combining both sources stays far below the
+// cap (8 header values x 8 query values = 64), so 64 is an entire order of
+// magnitude of headroom over sane use. Unbounded, a crafted request would be
+// far worse: Go's default 1MB header budget fits ~70k duplicate values per
+// header (~15 bytes per line), and the cartesian product across rewrites
+// reaches billions of records; the cap bounds worst-case cost at 64 SAR calls
+// per request.
+const maxEndpointAuthorizationRecords = 64
+
 func attributesFromEndpointResourceRules(userInfo user.Info, request *http.Request, rules []EndpointResourceRule, pathParams map[string]string) ([]authorizer.Attributes, error) {
 	var attrsOut []authorizer.Attributes
 	for _, rule := range rules {
@@ -410,7 +422,14 @@ func attributesFromEndpointResourceRules(userInfo user.Info, request *http.Reque
 		// The reverse proxy forwards every repeated header/query value to the
 		// upstream untouched, so authorization must cover every value: one
 		// record per rewrite value (cartesian when a rule combines header
-		// and query rewrites).
+		// and query rewrites), bounded across all rules by the record budget.
+		remaining := maxEndpointAuthorizationRecords - len(attrsOut)
+		if len(headerValues)*len(queryValues) > remaining {
+			return nil, fmt.Errorf(
+				"endpoint rewrite expansion exceeds %d authorization records for a single request",
+				maxEndpointAuthorizationRecords,
+			)
+		}
 		for _, headerValue := range headerValues {
 			for _, queryValue := range queryValues {
 				templateData := TemplateData{

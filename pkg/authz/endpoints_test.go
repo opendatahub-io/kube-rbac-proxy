@@ -80,6 +80,8 @@ func testFormat2Config(pattern string, rewrites SubjectAccessReviewRewrites, nam
 	}
 }
 
+// A non-canonical pattern is normalized at load and must match the requests
+// it was intended for; silently never matching is the vulnerability.
 func TestMatchEndpoint_NonCanonicalPatterns(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -132,11 +134,9 @@ func TestMatchEndpoint_NonCanonicalPatterns(t *testing.T) {
 			cfg := testFormat2Config(c.pattern, SubjectAccessReviewRewrites{}, "{{.FromHeader}}")
 
 			if err := ValidateAuthorizationConfig(cfg); err != nil {
-				t.Logf("pattern %q rejected at startup: %v", c.pattern, err)
-				return
+				t.Fatalf("pattern %q rejected at startup, but normalization must make it valid: %v", c.pattern, err)
 			}
 
-			// PrepareEndpoints populates PathParts, as in the main binary.
 			cfg.PrepareEndpoints()
 			endpoint := cfg.Endpoints[0]
 			for _, r := range c.requests {
@@ -773,6 +773,36 @@ func TestEndpointAttributesFromRequest_RepeatedQueryValues(t *testing.T) {
 				want, authorized,
 			)
 		}
+	}
+}
+
+func TestEndpointAttributesFromRequest_RewriteExpansionLimit(t *testing.T) {
+	cfg := testFormat2Config(
+		"/api/v1/tenants/{tenant}/events",
+		SubjectAccessReviewRewrites{ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Tenant"}},
+		"{{.FromHeader}}",
+	)
+	cfg.PrepareEndpoints()
+
+	over := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+	for range 100 {
+		over.Header.Add("X-Tenant", "tenant")
+	}
+	_, _, err := EndpointAttributesFromRequest(testUser("u"), over, cfg)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err=%v, want expansion-limit error for 100 repeated header values", err)
+	}
+
+	atLimit := httptest.NewRequest(http.MethodPost, "/api/v1/tenants/acme/events", nil)
+	for range maxEndpointAuthorizationRecords {
+		atLimit.Header.Add("X-Tenant", "tenant")
+	}
+	attrs, matched, err := EndpointAttributesFromRequest(testUser("u"), atLimit, cfg)
+	if err != nil {
+		t.Fatalf("err=%v, want no error at the limit", err)
+	}
+	if !matched || len(attrs) != maxEndpointAuthorizationRecords {
+		t.Fatalf("matched=%v len(attrs)=%d, want %d records at the limit", matched, len(attrs), maxEndpointAuthorizationRecords)
 	}
 }
 

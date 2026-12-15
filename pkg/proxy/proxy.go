@@ -63,9 +63,6 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 		// If the request path matched an endpoint entry, use only those attributes (errors from
 		// rules, e.g. ErrEndpointMethodNotAllowed, are propagated; empty attrs without error is still possible for misconfigured empty resources).
 		if matched {
-			for _, a := range attrs {
-				klog.V(5).Infof("kube-rbac-proxy request attributes (endpoint rule): attrs=%#+v", a)
-			}
 			return attrs, nil
 		}
 	}
@@ -90,12 +87,6 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 	}
 
 	var allAttrs []authorizer.Attributes
-
-	defer func() {
-		for _, attrs := range allAttrs {
-			klog.V(5).Infof("kube-rbac-proxy request attributes: attrs=%#+v", attrs)
-		}
-	}()
 
 	// Format1 with no resource block: authorize as a non-resource request against the incoming URL path.
 	if n.authzConfig.ResourceAttributes == nil {
