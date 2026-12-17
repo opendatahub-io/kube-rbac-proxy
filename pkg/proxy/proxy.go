@@ -139,15 +139,39 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 
 	// Format1 with rewrites: one SAR per collected rewrite value, expanding {{ .Value }} in resource field templates.
 	for _, param := range params {
+		namespace, err := templateWithValue(n.authzConfig.ResourceAttributes.Namespace, param)
+		if err != nil {
+			return nil, err
+		}
+		apiGroup, err := templateWithValue(n.authzConfig.ResourceAttributes.APIGroup, param)
+		if err != nil {
+			return nil, err
+		}
+		apiVersion, err := templateWithValue(n.authzConfig.ResourceAttributes.APIVersion, param)
+		if err != nil {
+			return nil, err
+		}
+		resource, err := templateWithValue(n.authzConfig.ResourceAttributes.Resource, param)
+		if err != nil {
+			return nil, err
+		}
+		subresource, err := templateWithValue(n.authzConfig.ResourceAttributes.Subresource, param)
+		if err != nil {
+			return nil, err
+		}
+		name, err := templateWithValue(n.authzConfig.ResourceAttributes.Name, param)
+		if err != nil {
+			return nil, err
+		}
 		attrs := authorizer.AttributesRecord{
 			User:            u,
 			Verb:            apiVerb,
-			Namespace:       templateWithValue(n.authzConfig.ResourceAttributes.Namespace, param),
-			APIGroup:        templateWithValue(n.authzConfig.ResourceAttributes.APIGroup, param),
-			APIVersion:      templateWithValue(n.authzConfig.ResourceAttributes.APIVersion, param),
-			Resource:        templateWithValue(n.authzConfig.ResourceAttributes.Resource, param),
-			Subresource:     templateWithValue(n.authzConfig.ResourceAttributes.Subresource, param),
-			Name:            templateWithValue(n.authzConfig.ResourceAttributes.Name, param),
+			Namespace:       namespace,
+			APIGroup:        apiGroup,
+			APIVersion:      apiVersion,
+			Resource:        resource,
+			Subresource:     subresource,
+			Name:            name,
 			ResourceRequest: true,
 		}
 		allAttrs = append(allAttrs, attrs)
@@ -155,12 +179,14 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 	return allAttrs, nil
 }
 
-func templateWithValue(templateString, value string) string {
-	tmpl, _ := template.New("valueTemplate").Parse(templateString)
-	out := bytes.NewBuffer(nil)
-	err := tmpl.Execute(out, struct{ Value string }{Value: value})
+func templateWithValue(templateString, value string) (string, error) {
+	tmpl, err := template.New("valueTemplate").Parse(templateString)
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("failed to parse template %q: %w", templateString, err)
 	}
-	return out.String()
+	out := bytes.NewBuffer(nil)
+	if err := tmpl.Execute(out, struct{ Value string }{Value: value}); err != nil {
+		return "", fmt.Errorf("failed to execute template %q with value %q: %w", templateString, value, err)
+	}
+	return out.String(), nil
 }

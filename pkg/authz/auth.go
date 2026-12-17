@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"text/template"
 	"time"
 
 	"k8s.io/apiserver/pkg/authorization/authorizer"
@@ -201,4 +202,36 @@ func NewStaticAuthorizer(config []StaticAuthorizationConfig) (*staticAuthorizer,
 		}
 	}
 	return &staticAuthorizer{config}, nil
+}
+
+// ValidateFormat1Templates parses all Format1 resourceAttributes templates
+// and returns an error if any fail to parse. This mirrors the Format2
+// validation in ValidateAuthorizationConfig and catches malformed operator
+// configuration at startup instead of panicking per request.
+func ValidateFormat1Templates(cfg *Config) error {
+	if cfg == nil || cfg.ResourceAttributes == nil {
+		return nil
+	}
+	ra := cfg.ResourceAttributes
+	fields := []struct {
+		name  string
+		value string
+	}{
+		{"namespace", ra.Namespace},
+		{"apiGroup", ra.APIGroup},
+		{"apiVersion", ra.APIVersion},
+		{"resource", ra.Resource},
+		{"subresource", ra.Subresource},
+		{"name", ra.Name},
+		{"verb", ra.Verb},
+	}
+	for _, f := range fields {
+		if f.value == "" {
+			continue
+		}
+		if _, err := template.New("valueTemplate").Parse(f.value); err != nil {
+			return fmt.Errorf("authorization.resourceAttributes.%s: invalid template %q: %w", f.name, f.value, err)
+		}
+	}
+	return nil
 }
