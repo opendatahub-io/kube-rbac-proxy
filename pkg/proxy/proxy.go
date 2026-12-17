@@ -182,11 +182,14 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 func templateWithValue(templateString, value string) (string, error) {
 	tmpl, err := template.New("valueTemplate").Parse(templateString)
 	if err != nil {
-		return "", fmt.Errorf("failed to parse template %q: %w", templateString, err)
+		return "", fmt.Errorf("failed to parse template: %w", err)
 	}
 	out := bytes.NewBuffer(nil)
 	if err := tmpl.Execute(out, struct{ Value string }{Value: value}); err != nil {
-		return "", fmt.Errorf("failed to execute template %q with value %q: %w", templateString, value, err)
+		// The value is deliberately excluded: rewrite sources can carry
+		// credentials (e.g. Authorization headers), and logging it would
+		// leak secrets (CWE-532).
+		return "", fmt.Errorf("failed to execute template: %w", err)
 	}
 	return out.String(), nil
 }

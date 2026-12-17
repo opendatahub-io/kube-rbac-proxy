@@ -209,10 +209,14 @@ func NewStaticAuthorizer(config []StaticAuthorizationConfig) (*staticAuthorizer,
 // validation in ValidateAuthorizationConfig and catches malformed operator
 // configuration at startup instead of panicking per request.
 func ValidateFormat1Templates(cfg *Config) error {
-	if cfg == nil || cfg.ResourceAttributes == nil {
+	if cfg == nil || cfg.ResourceAttributes == nil || cfg.Rewrites == nil {
+		// Without rewrites the fields are sent as literals, not templates,
+		// so there is nothing to validate.
 		return nil
 	}
 	ra := cfg.ResourceAttributes
+	// verb is excluded: the rewrite path always uses the HTTP-method-derived
+	// verb and never expands a verb template.
 	fields := []struct {
 		name  string
 		value string
@@ -223,14 +227,13 @@ func ValidateFormat1Templates(cfg *Config) error {
 		{"resource", ra.Resource},
 		{"subresource", ra.Subresource},
 		{"name", ra.Name},
-		{"verb", ra.Verb},
 	}
 	for _, f := range fields {
 		if f.value == "" {
 			continue
 		}
 		if _, err := template.New("valueTemplate").Parse(f.value); err != nil {
-			return fmt.Errorf("authorization.resourceAttributes.%s: invalid template %q: %w", f.name, f.value, err)
+			return fmt.Errorf("authorization.resourceAttributes.%s: invalid template: %w", f.name, err)
 		}
 	}
 	return nil
