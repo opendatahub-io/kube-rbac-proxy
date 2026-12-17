@@ -78,10 +78,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/textproto"
 	"path"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"text/template"
+	"text/template/parse"
 
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
@@ -160,8 +164,8 @@ func cleanEndpointPath(p string) string {
 // MatchEndpoint reports whether requestPath matches the configured endpoint pattern.
 // Both sides are normalized with cleanEndpointPath; matching is exact by segment count
 // against the endpoint pattern (after PrepareEndpoints). A named capture segment such as
-// "{tenant}" or a wildcard "*" matches exactly one request segment; neither matches zero
-// or multiple trailing segments.
+// "{tenant}" or a wildcard "*" matches exactly one nonempty request segment; neither
+// matches an empty segment, zero, or multiple trailing segments.
 func MatchEndpoint(requestPath string, endpoint Endpoint) bool {
 	return matchEndpoint(requestPath, endpoint)
 }
@@ -177,10 +181,12 @@ func matchEndpoint(requestPath string, endpoint Endpoint) bool {
 		return false
 	}
 	for segmentIndex, patternSegment := range patternParts {
-		if strings.HasPrefix(patternSegment, "{") && strings.HasSuffix(patternSegment, "}") {
-			continue
-		}
-		if patternSegment == "*" {
+		isCapture := strings.HasPrefix(patternSegment, "{") && strings.HasSuffix(patternSegment, "}")
+		if isCapture || patternSegment == "*" {
+			// Captures and wildcards must bind a nonempty segment (empty would render an empty namespace).
+			if endpointParts[segmentIndex] == "" {
+				return false
+			}
 			continue
 		}
 		if strings.ContainsAny(patternSegment, "{}") {
@@ -242,29 +248,24 @@ func ValidateAuthorizationConfig(cfg *Config) error {
 	if cfg == nil {
 		return nil
 	}
-	normalizedPaths := map[string]int{}
+	shapes := map[string]shapeEntry{}
+	var normalizedShapes []string
 	for endpointIndex, endpoint := range cfg.Endpoints {
 		if strings.TrimSpace(endpoint.Path) == "" {
 			return fmt.Errorf("authorization.endpoints[%d]: path must be non-empty", endpointIndex)
 		}
 		normalized := cleanEndpointPath(endpoint.Path)
-		if previousIndex, exists := normalizedPaths[normalized]; exists {
-			// Identical-rule duplicates are harmless redundancy; different rules
-			// would silently flip which entry matches.
-			if !reflect.DeepEqual(endpoint.Mappings, cfg.Endpoints[previousIndex].Mappings) {
-				return fmt.Errorf(
-					"authorization.endpoints[%d] (path %q): normalizes to the same path %q as authorization.endpoints[%d] (path %q) with different rules; only the first entry would ever match",
-					endpointIndex, endpoint.Path, normalized, previousIndex, cfg.Endpoints[previousIndex].Path,
-				)
+		for segment := range strings.SplitSeq(endpoint.Path, "/") {
+			if segment == "." || segment == ".." {
+				return fmt.Errorf("authorization.endpoints[%d] (path %q): must not contain %q segments", endpointIndex, endpoint.Path, segment)
 			}
-		} else {
-			normalizedPaths[normalized] = endpointIndex
 		}
 		if len(endpoint.Mappings) == 0 {
 			return fmt.Errorf("authorization.endpoints[%d] (path %q): mappings must contain at least one entry", endpointIndex, endpoint.Path)
 		}
-		captureNames := map[string]struct{}{}
-		for _, segment := range strings.Split(endpoint.Path, "/") {
+		positions := map[string]int{}
+		segmentIndex := 0
+		for segment := range strings.SplitSeq(normalized, "/") {
 			if strings.HasPrefix(segment, "{") || strings.HasSuffix(segment, "}") || strings.ContainsAny(segment, "{}") {
 				if len(segment) < 3 || segment[0] != '{' || segment[len(segment)-1] != '}' {
 					return fmt.Errorf("authorization.endpoints[%d] (path %q): malformed path capture %q", endpointIndex, endpoint.Path, segment)
@@ -273,11 +274,12 @@ func ValidateAuthorizationConfig(cfg *Config) error {
 				if !validPathCaptureName(name) {
 					return fmt.Errorf("authorization.endpoints[%d] (path %q): invalid path capture name %q", endpointIndex, endpoint.Path, name)
 				}
-				if _, exists := captureNames[name]; exists {
+				if _, exists := positions[name]; exists {
 					return fmt.Errorf("authorization.endpoints[%d] (path %q): duplicate path capture %q", endpointIndex, endpoint.Path, name)
 				}
-				captureNames[name] = struct{}{}
+				positions[name] = segmentIndex
 			}
+			segmentIndex++
 		}
 		for mappingIndex, mapping := range endpoint.Mappings {
 			if len(mapping.Methods) == 0 {
@@ -286,14 +288,142 @@ func ValidateAuthorizationConfig(cfg *Config) error {
 			if len(mapping.Resources) == 0 {
 				return fmt.Errorf("authorization.endpoints[%d] (path %q): mappings[%d] must contain at least one resource rule", endpointIndex, endpoint.Path, mappingIndex)
 			}
+			if len(mapping.Resources) > MaxRewriteAuthorizationRecords {
+				return fmt.Errorf(
+					"authorization.endpoints[%d] (path %q): mappings[%d] exceeds %d resource rules (per-request authorization record budget)",
+					endpointIndex, endpoint.Path, mappingIndex, MaxRewriteAuthorizationRecords,
+				)
+			}
 			for resourceIndex, rule := range mapping.Resources {
 				if err := validateEndpointResourceRuleRewrites(endpointIndex, endpoint.Path, mappingIndex, resourceIndex, &rule.Rewrites); err != nil {
 					return err
 				}
+				if err := validateResourceAttributeCaptures(endpointIndex, endpoint.Path, mappingIndex, resourceIndex, rule.ResourceAttributes, positions); err != nil {
+					return err
+				}
 			}
+		}
+		// Identical-shape duplicates are harmless; different rules would flip which entry matches.
+		shape := endpointShape(normalized)
+		if previous, exists := shapes[shape]; exists {
+			currentMappings, currentUsesBindings := comparableMappings(endpoint.Mappings, positions)
+			previousMappings, previousUsesBindings := comparableMappings(cfg.Endpoints[previous.endpointIndex].Mappings, previous.positions)
+			if ((currentUsesBindings || previousUsesBindings) && !reflect.DeepEqual(positions, previous.positions)) ||
+				!reflect.DeepEqual(currentMappings, previousMappings) {
+				return fmt.Errorf(
+					"authorization.endpoints[%d] (path %q): matches the same paths as authorization.endpoints[%d] (path %q) with different rules; only the first entry would ever match",
+					endpointIndex, endpoint.Path, previous.endpointIndex, cfg.Endpoints[previous.endpointIndex].Path,
+				)
+			}
+		} else {
+			shapes[shape] = shapeEntry{endpointIndex: endpointIndex, positions: positions}
+			if endpoint.Path != normalized {
+				normalizedShapes = append(normalizedShapes, shape)
+			}
+		}
+		// Check whether normalization can displace a previously matching endpoint.
+		if endpoint.Path != normalized {
+			continue
+		}
+		for _, earlierShape := range normalizedShapes {
+			if earlierShape == shape || !endpointShapesOverlap(earlierShape, shape) {
+				continue
+			}
+			earlier := shapes[earlierShape]
+			previous := cfg.Endpoints[earlier.endpointIndex]
+			if reflect.DeepEqual(endpoint.Mappings, previous.Mappings) &&
+				reflect.DeepEqual(positions, earlier.positions) {
+				continue
+			}
+			return fmt.Errorf(
+				"authorization.endpoints[%d] (path %q) overlaps authorization.endpoints[%d] (path %q) after normalization; the earlier entry would take precedence",
+				earlier.endpointIndex, previous.Path, endpointIndex, endpoint.Path,
+			)
 		}
 	}
 	return nil
+}
+
+type shapeEntry struct {
+	endpointIndex int
+	positions     map[string]int
+}
+
+// endpointShape collapses named captures to "*" so same-matching entries share a key.
+func endpointShape(normalizedPath string) string {
+	segments := strings.Split(normalizedPath, "/")
+	for i, segment := range segments {
+		if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
+			segments[i] = "*"
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
+func endpointShapesOverlap(first, second string) bool {
+	firstSegments := strings.Split(first, "/")
+	secondSegments := strings.Split(second, "/")
+	if len(firstSegments) != len(secondSegments) {
+		return false
+	}
+	for i, firstSegment := range firstSegments {
+		secondSegment := secondSegments[i]
+		if firstSegment != secondSegment &&
+			!(firstSegment == "*" && secondSegment != "") &&
+			!(secondSegment == "*" && firstSegment != "") {
+			return false
+		}
+	}
+	return true
+}
+
+// comparableMappings compares the first mapping selected for each method.
+// Resource order matters because authorization stops at the first failure.
+func comparableMappings(mappings []EndpointMapping, positions map[string]int) (map[string][]EndpointResourceRule, bool) {
+	out := map[string][]EndpointResourceRule{}
+	usesBindings := false
+	for _, mapping := range mappings {
+		var resources []EndpointResourceRule
+		for _, method := range mapping.Methods {
+			method = strings.ToLower(method)
+			if _, exists := out[method]; exists {
+				continue
+			}
+			if resources == nil {
+				var rulesUseBindings bool
+				resources, rulesUseBindings = comparableResources(mapping.Resources, positions)
+				usesBindings = usesBindings || rulesUseBindings
+			}
+			out[method] = resources
+		}
+	}
+	return out, usesBindings
+}
+
+func comparableResources(resources []EndpointResourceRule, positions map[string]int) ([]EndpointResourceRule, bool) {
+	out := slices.Clone(resources)
+	usesBindings := false
+	for i := range out {
+		rule := &out[i]
+		if header := rule.Rewrites.ByHTTPHeader; header != nil {
+			canonicalHeader := *header
+			canonicalHeader.Name = textproto.CanonicalMIMEHeaderKey(header.Name)
+			rule.Rewrites.ByHTTPHeader = &canonicalHeader
+		}
+		for _, field := range resourceAttributeFields(&rule.ResourceAttributes) {
+			analysis, err := analyzeCaptureTemplate(*field.value)
+			usesBindings = usesBindings || err != nil || analysis.usesBindings
+			if err != nil || analysis.root == nil || analysis.hasNamedTemplates {
+				continue
+			}
+			if analysis.usesBindings {
+				*field.value = analysis.root.String()
+			} else {
+				*field.value = analysis.normalize(positions)
+			}
+		}
+	}
+	return out, usesBindings
 }
 
 func validateEndpointResourceRuleRewrites(endpointIndex int, endpointPath string, mappingIndex, resourceIndex int, rewrites *SubjectAccessReviewRewrites) error {
@@ -311,6 +441,175 @@ func validateEndpointResourceRuleRewrites(endpointIndex int, endpointPath string
 			"authorization.endpoints[%d] (path %q): mappings[%d].resources[%d].rewrites.byQueryParameter must specify a non-empty name",
 			endpointIndex, endpointPath, mappingIndex, resourceIndex,
 		)
+	}
+	return nil
+}
+
+func validateResourceAttributeCaptures(endpointIndex int, endpointPath string, mappingIndex, resourceIndex int, resAttrs ResourceAttributes, positions map[string]int) error {
+	for _, field := range resourceAttributeFields(&resAttrs) {
+		analysis, err := analyzeCaptureTemplate(*field.value)
+		if err != nil {
+			return fmt.Errorf(
+				"authorization.endpoints[%d] (path %q): mappings[%d].resources[%d].resourceAttributes.%s: %w",
+				endpointIndex, endpointPath, mappingIndex, resourceIndex, field.name, err,
+			)
+		}
+		for _, ref := range analysis.refs {
+			if _, ok := positions[*ref.name]; !ok {
+				return fmt.Errorf(
+					"authorization.endpoints[%d] (path %q): mappings[%d].resources[%d].resourceAttributes.%s references unknown path capture %q",
+					endpointIndex, endpointPath, mappingIndex, resourceIndex, field.name, *ref.name,
+				)
+			}
+		}
+	}
+	return nil
+}
+
+type resourceAttributeField struct {
+	name  string
+	value *string
+}
+
+// resourceAttributeFields returns the template-bearing fields of a rule.
+func resourceAttributeFields(attrs *ResourceAttributes) []resourceAttributeField {
+	return []resourceAttributeField{
+		{"verb", &attrs.Verb},
+		{"namespace", &attrs.Namespace},
+		{"apiGroup", &attrs.APIGroup},
+		{"apiVersion", &attrs.APIVersion},
+		{"resource", &attrs.Resource},
+		{"subresource", &attrs.Subresource},
+		{"name", &attrs.Name},
+	}
+}
+
+type captureReference struct {
+	name   *string
+	quoted *string
+}
+
+type captureTemplate struct {
+	root              *parse.ListNode
+	refs              []captureReference
+	usesBindings      bool
+	hasNamedTemplates bool
+}
+
+func analyzeCaptureTemplate(source string) (captureTemplate, error) {
+	if source == "" {
+		return captureTemplate{}, nil
+	}
+	tmpl, err := template.New("endpointField").Parse(source)
+	if err != nil {
+		return captureTemplate{}, err
+	}
+	analysis := captureTemplate{root: tmpl.Tree.Root, hasNamedTemplates: len(tmpl.Templates()) > 1}
+	analysis.visit(analysis.root, true)
+	return analysis, nil
+}
+
+// normalize edits only the parsed comparison copy. Capture names are replaced
+// with positions that cannot appear as valid capture names in configuration.
+func (t captureTemplate) normalize(positions map[string]int) string {
+	for _, ref := range t.refs {
+		position := fmt.Sprintf("@%d", positions[*ref.name])
+		*ref.name = position
+		if ref.quoted != nil {
+			*ref.quoted = strconv.Quote(position)
+		}
+	}
+	return t.root.String()
+}
+
+func (t *captureTemplate) visit(node parse.Node, rootDot bool) {
+	if selector := pathParamsSelector(node, rootDot); len(selector) != 0 {
+		if len(selector) == 1 {
+			t.usesBindings = true
+		} else {
+			t.refs = append(t.refs, captureReference{name: &selector[1]})
+		}
+		return
+	}
+	switch n := node.(type) {
+	case *parse.ListNode:
+		if n != nil {
+			for _, child := range n.Nodes {
+				t.visit(child, rootDot)
+			}
+		}
+	case *parse.ActionNode:
+		t.visit(n.Pipe, rootDot)
+	case *parse.PipeNode:
+		for _, variable := range n.Decl {
+			if variable.Ident[0] == "$" {
+				t.usesBindings = true
+			}
+		}
+		for _, command := range n.Cmds {
+			t.visit(command, rootDot)
+		}
+	case *parse.CommandNode:
+		args := n.Args
+		if id, ok := args[0].(*parse.IdentifierNode); ok && id.Ident == "index" &&
+			len(args) >= 3 && len(pathParamsSelector(args[1], rootDot)) == 1 {
+			if key, ok := args[2].(*parse.StringNode); ok {
+				t.refs = append(t.refs, captureReference{name: &key.Text, quoted: &key.Quoted})
+				args = args[3:]
+			}
+		}
+		for _, arg := range args {
+			t.visit(arg, rootDot)
+		}
+	case *parse.ChainNode:
+		if len(pathParamsSelector(n.Node, rootDot)) == 1 {
+			t.refs = append(t.refs, captureReference{name: &n.Field[0]})
+		} else {
+			t.visit(n.Node, rootDot)
+		}
+	case *parse.IfNode:
+		t.visit(n.Pipe, rootDot)
+		t.visit(n.List, rootDot)
+		t.visit(n.ElseList, rootDot)
+	case *parse.RangeNode:
+		t.visit(n.Pipe, rootDot)
+		t.visit(n.List, false)
+		t.visit(n.ElseList, rootDot)
+	case *parse.WithNode:
+		t.visit(n.Pipe, rootDot)
+		t.visit(n.List, false)
+		t.visit(n.ElseList, rootDot)
+	case *parse.DotNode:
+		t.usesBindings = t.usesBindings || rootDot
+	case *parse.VariableNode:
+		t.usesBindings = t.usesBindings || (len(n.Ident) == 1 && n.Ident[0] == "$")
+	case *parse.TemplateNode:
+		// Named templates can receive a different dot and refer to other definitions.
+		t.usesBindings = true
+		if n.Pipe != nil {
+			t.visit(n.Pipe, rootDot)
+		}
+	}
+}
+
+func pathParamsSelector(node parse.Node, rootDot bool) []string {
+	var fields []string
+	switch n := node.(type) {
+	case *parse.FieldNode:
+		if rootDot {
+			fields = n.Ident
+		}
+	case *parse.VariableNode:
+		if n.Ident[0] == "$" {
+			fields = n.Ident[1:]
+		}
+	case *parse.PipeNode:
+		if len(n.Cmds) == 1 && len(n.Cmds[0].Args) == 1 {
+			return pathParamsSelector(n.Cmds[0].Args[0], rootDot)
+		}
+	}
+	if len(fields) != 0 && fields[0] == "PathParams" {
+		return fields
 	}
 	return nil
 }
@@ -337,27 +636,26 @@ func HTTPToKubeVerb(httpVerb string) string {
 	}
 }
 
-func applyEndpointFieldTemplate(templateString string, values TemplateData) (string, error) {
+func expandEndpointResourceField(fieldName, templateString string, templateData TemplateData) (string, error) {
 	if templateString == "" {
 		return "", nil
 	}
 	tmpl, err := template.New("endpointField").Parse(templateString)
 	if err != nil {
-		return "", fmt.Errorf("parse template %q: %w", templateString, err)
+		return "", fmt.Errorf("resourceAttributes.%s: parse template %q: %w", fieldName, templateString, err)
 	}
 	output := bytes.NewBuffer(nil)
-	if err := tmpl.Execute(output, values); err != nil {
-		return "", fmt.Errorf("execute template %q: %w", templateString, err)
+	if err := tmpl.Execute(output, templateData); err != nil {
+		return "", fmt.Errorf("resourceAttributes.%s: execute template %q: %w", fieldName, templateString, err)
+	}
+	if fieldName == "namespace" && output.Len() == 0 {
+		var analysis captureTemplate
+		analysis.visit(tmpl.Tree.Root, true)
+		if analysis.usesBindings || len(analysis.refs) != 0 {
+			return "", fmt.Errorf("resourceAttributes.namespace: path capture template resolved to an empty namespace")
+		}
 	}
 	return output.String(), nil
-}
-
-func expandEndpointResourceField(fieldName, templateString string, templateData TemplateData) (string, error) {
-	s, err := applyEndpointFieldTemplate(templateString, templateData)
-	if err != nil {
-		return "", fmt.Errorf("resourceAttributes.%s: %w", fieldName, err)
-	}
-	return s, nil
 }
 
 // rulesForEndpointMethod returns the resource rules from the first mapping that accepts
@@ -390,27 +688,23 @@ func EndpointAttributesFromRequest(userInfo user.Info, request *http.Request, cf
 			return nil, true, ErrEndpointMethodNotAllowed
 		}
 		pathParams := extractPathCaptures(request.URL.Path, endpoint)
-		attrs, err := attributesFromEndpointResourceRules(userInfo, request, rules, pathParams)
+		attrs, err := attributesFromEndpointResourceRules(userInfo, request, endpoint.Path, rules, pathParams)
 		return attrs, true, err
 	}
 	return nil, false, nil
 }
 
-// maxEndpointAuthorizationRecords caps how many SubjectAccessReview records
-// one request may produce; each record costs one SAR webhook call to the API
-// server. Legitimate configs use one rewrite source per rule with single-digit
-// repeated values, and even a rule combining both sources stays far below the
-// cap (8 header values x 8 query values = 64), so 64 is an entire order of
-// magnitude of headroom over sane use. Unbounded, a crafted request would be
-// far worse: Go's default 1MB header budget fits ~70k duplicate values per
-// header (~15 bytes per line), and the cartesian product across rewrites
-// reaches billions of records; the cap bounds worst-case cost at 64 SAR calls
-// per request.
-const maxEndpointAuthorizationRecords = 64
+// MaxRewriteAuthorizationRecords limits the authorization records per request
+// in both formats. Format1 counts values; Format2 sums header × query
+// combinations across resource rules, counting an unconfigured source as one.
+// A single 8 × 8 rule uses the full budget; 9 × 8 exceeds it and returns HTTP 400.
+// This bounds authorization work even when repeated values fit HTTP size limits.
+const MaxRewriteAuthorizationRecords = 64
 
-func attributesFromEndpointResourceRules(userInfo user.Info, request *http.Request, rules []EndpointResourceRule, pathParams map[string]string) ([]authorizer.Attributes, error) {
+func attributesFromEndpointResourceRules(userInfo user.Info, request *http.Request, endpointPath string, rules []EndpointResourceRule, pathParams map[string]string) ([]authorizer.Attributes, error) {
 	var attrsOut []authorizer.Attributes
-	for _, rule := range rules {
+	kubeVerb := HTTPToKubeVerb(request.Method)
+	for ruleIndex, rule := range rules {
 		headerValues, err := endpointRewriteHeaderValues(request, &rule.Rewrites)
 		if err != nil {
 			return nil, err
@@ -423,17 +717,18 @@ func attributesFromEndpointResourceRules(userInfo user.Info, request *http.Reque
 		// upstream untouched, so authorization must cover every value: one
 		// record per rewrite value (cartesian when a rule combines header
 		// and query rewrites), bounded across all rules by the record budget.
-		remaining := maxEndpointAuthorizationRecords - len(attrsOut)
-		if len(headerValues)*len(queryValues) > remaining {
+		remaining := MaxRewriteAuthorizationRecords - len(attrsOut)
+		// Division instead of multiplication: the product can overflow int on 32-bit.
+		if len(queryValues) > remaining/len(headerValues) {
 			return nil, fmt.Errorf(
-				"endpoint rewrite expansion exceeds %d authorization records for a single request",
-				maxEndpointAuthorizationRecords,
+				"endpoint %q rule %d rewrite expansion exceeds %d authorization records for a single request",
+				endpointPath, ruleIndex, MaxRewriteAuthorizationRecords,
 			)
 		}
 		for _, headerValue := range headerValues {
 			for _, queryValue := range queryValues {
 				templateData := TemplateData{
-					FromMethod:      HTTPToKubeVerb(request.Method),
+					FromMethod:      kubeVerb,
 					PathParams:      pathParams,
 					FromHeader:      headerValue,
 					FromQueryString: queryValue,
@@ -461,24 +756,28 @@ func endpointRewriteHeaderValues(request *http.Request, rewrites *SubjectAccessR
 	if rewrites == nil || rewrites.ByHTTPHeader == nil || rewrites.ByHTTPHeader.Name == "" {
 		return []string{""}, nil
 	}
-	name := rewrites.ByHTTPHeader.Name
-	values := request.Header.Values(name)
-	if len(values) == 0 || values[0] == "" {
-		return nil, fmt.Errorf("required header %q is missing", name)
-	}
-	return values, nil
+	return rewriteValuesOrError("header", rewrites.ByHTTPHeader.Name, request.Header.Values(rewrites.ByHTTPHeader.Name))
 }
 
-// endpointRewriteQueryValues returns all rewrite-query values; a single
-// empty value when the rule has no query rewrite.
+// endpointRewriteQueryValues returns all rewrite-query values; a single empty
+// value when the rule has no query rewrite.
 func endpointRewriteQueryValues(request *http.Request, rewrites *SubjectAccessReviewRewrites) ([]string, error) {
-	name := rewriteQueryParamName(rewrites)
-	if name == "" {
+	if rewrites == nil || rewrites.ByQueryParameter == nil || rewrites.ByQueryParameter.Name == "" {
 		return []string{""}, nil
 	}
-	values, ok := request.URL.Query()[name]
-	if !ok || len(values) == 0 {
-		return nil, fmt.Errorf("required query parameter %q is missing", name)
+	return rewriteValuesOrError("query", rewrites.ByQueryParameter.Name, request.URL.Query()[rewrites.ByQueryParameter.Name])
+}
+
+// rewriteValuesOrError requires every collected rewrite value to be present
+// and nonempty: an empty value would render an empty template value, widening
+// namespaced rules to cluster scope (compatibility break: empties previously
+// passed through).
+func rewriteValuesOrError(kind, name string, values []string) ([]string, error) {
+	if len(values) == 0 {
+		return nil, fmt.Errorf("required %s %q is missing", kind, name)
+	}
+	if slices.Contains(values, "") {
+		return nil, fmt.Errorf("required %s %q has an empty value", kind, name)
 	}
 	return values, nil
 }
@@ -528,13 +827,6 @@ func buildEndpointResourceAttributes(userInfo user.Info, resAttrs ResourceAttrib
 		Name:            name,
 		ResourceRequest: true,
 	}, nil
-}
-
-func rewriteQueryParamName(rewrites *SubjectAccessReviewRewrites) string {
-	if rewrites.ByQueryParameter != nil && rewrites.ByQueryParameter.Name != "" {
-		return rewrites.ByQueryParameter.Name
-	}
-	return ""
 }
 
 // CollectRewriteParams gathers rewrite values for Format1 authorization using the same
