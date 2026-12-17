@@ -215,8 +215,9 @@ func ValidateFormat1Templates(cfg *Config) error {
 		return nil
 	}
 	ra := cfg.ResourceAttributes
-	// verb is excluded: the rewrite path always uses the HTTP-method-derived
-	// verb and never expands a verb template.
+	// verb is excluded: the rewrite path uses it as a literal override
+	// (proxy.go overrides apiVerb with it before template expansion), not
+	// as a template that gets expanded per rewrite value.
 	fields := []struct {
 		name  string
 		value string
