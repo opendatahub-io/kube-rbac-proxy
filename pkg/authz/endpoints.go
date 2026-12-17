@@ -368,11 +368,12 @@ func endpointShapesOverlap(first, second string) bool {
 	}
 	for i, firstSegment := range firstSegments {
 		secondSegment := secondSegments[i]
-		if firstSegment != secondSegment &&
-			!(firstSegment == "*" && secondSegment != "") &&
-			!(secondSegment == "*" && firstSegment != "") {
-			return false
+		if firstSegment == secondSegment ||
+			(firstSegment == "*" && secondSegment != "") ||
+			(secondSegment == "*" && firstSegment != "") {
+			continue
 		}
+		return false
 	}
 	return true
 }
@@ -504,7 +505,7 @@ func analyzeCaptureTemplate(source string) (captureTemplate, error) {
 	if err != nil {
 		return captureTemplate{}, err
 	}
-	analysis := captureTemplate{root: tmpl.Tree.Root, hasNamedTemplates: len(tmpl.Templates()) > 1}
+	analysis := captureTemplate{root: tmpl.Root, hasNamedTemplates: len(tmpl.Templates()) > 1}
 	analysis.visit(analysis.root, true)
 	return analysis, nil
 }
@@ -650,7 +651,7 @@ func expandEndpointResourceField(fieldName, templateString string, templateData 
 	}
 	if fieldName == "namespace" && output.Len() == 0 {
 		var analysis captureTemplate
-		analysis.visit(tmpl.Tree.Root, true)
+		analysis.visit(tmpl.Root, true)
 		if analysis.usesBindings || len(analysis.refs) != 0 {
 			return "", fmt.Errorf("resourceAttributes.namespace: path capture template resolved to an empty namespace")
 		}
