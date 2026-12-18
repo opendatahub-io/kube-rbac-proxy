@@ -112,6 +112,13 @@ Global flags:
       --version version[=true]   --version, --version=raw prints version information and quits; --version=vX.Y.Z... sets the reported version
 ```
 
+### Upgrading authorization configuration
+
+* **Format2 endpoint paths (`authorization.endpoints`):** Patterns with a missing leading slash, repeated slashes, or a trailing slash now match their normalized path. `.` and `..` segments are rejected at startup. The first matching path still owns the request, so place specific endpoints before overlapping wildcard or capture patterns. Startup rejects conflicting patterns that match the same paths and overlaps where normalization would give an earlier pattern precedence over a later canonical endpoint with different rules. Use canonical paths and check endpoint order before upgrading.
+* **Format2 templates:** Invalid template syntax and direct references to unknown path captures are rejected at startup. A configured namespace template that resolves to an empty value returns HTTP 400. Omit `namespace` for an intentionally cluster-scoped rule.
+* **Request rewrites (Format1 and Format2):** Empty rewrite header or query values now return HTTP 400, including when other values are nonempty. Send only nonempty values. Every generated authorization record must be allowed; a Format2 rule with both sources checks every header–query combination.
+* **Authorization budget:** Both formats allow at most 64 authorization records per request. Format1 counts collected rewrite values; Format2 counts records across all resource rules in the selected mapping. Over-budget requests return HTTP 400, and Format2 mappings with more than 64 resource rules are rejected at startup. Reduce repeated rewrite values or consolidate rules before upgrading.
+
 ### AI inference audit logging
 
 Set `--audit-log-profile=metadata` to attempt to emit one [OCSF 1.9.0 API Activity](https://github.com/ocsf/ocsf-schema/blob/v1.9.0/events/application/api_activity.json) event with the OCSF `ai_operation` profile per authentication-protected request. The default `--audit-log-profile=none` emits no audit events. These logging-profile values are kube-rbac-proxy configuration and do not replace the OCSF profile recorded inside each event. Audit records are written as JSON lines to stdout; operational logs remain on stderr. Requests matching `--ignore-paths`, requests rejected by `--allow-paths`, and the separate proxy health endpoint are not audited.

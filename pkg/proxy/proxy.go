@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/http"
+	"slices"
 	"text/template"
 
 	"github.com/brancz/kube-rbac-proxy/pkg/authn"
@@ -53,19 +54,14 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 		return nil, fmt.Errorf("error during authorization")
 	}
 
-	// When Format2 endpoints are configured, try path/method-scoped rules before Format1.
+	// Format2 endpoints take precedence over Format1 when the path matches.
+	// Attributes are not logged: template fields can carry request header/query values.
 	if len(n.authzConfig.Endpoints) > 0 {
 		attrs, matched, err := authz.EndpointAttributesFromRequest(u, r, n.authzConfig)
-		// Propagate errors from endpoint rules (e.g. required header or query missing).
 		if err != nil {
 			return nil, err
 		}
-		// If the request path matched an endpoint entry, use only those attributes (errors from
-		// rules, e.g. ErrEndpointMethodNotAllowed, are propagated; empty attrs without error is still possible for misconfigured empty resources).
 		if matched {
-			for _, a := range attrs {
-				klog.V(5).Infof("kube-rbac-proxy request attributes (endpoint rule): attrs=%#+v", a)
-			}
 			return attrs, nil
 		}
 	}
@@ -90,12 +86,6 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 	}
 
 	var allAttrs []authorizer.Attributes
-
-	defer func() {
-		for _, attrs := range allAttrs {
-			klog.V(5).Infof("kube-rbac-proxy request attributes: attrs=%#+v", attrs)
-		}
-	}()
 
 	// Format1 with no resource block: authorize as a non-resource request against the incoming URL path.
 	if n.authzConfig.ResourceAttributes == nil {
@@ -132,9 +122,11 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 
 	params := authz.CollectRewriteParams(r, n.authzConfig.Rewrites)
 
-	// Rewrites are configured but no header/query values were found: return empty (caller treats as bad request).
-	if len(params) == 0 {
-		return allAttrs, nil
+	if len(params) > authz.MaxRewriteAuthorizationRecords {
+		return nil, fmt.Errorf("rewrite expansion exceeds %d authorization records for a single request", authz.MaxRewriteAuthorizationRecords)
+	}
+	if slices.Contains(params, "") {
+		return nil, fmt.Errorf("authorization rewrite input has an empty value")
 	}
 
 	// Format1 with rewrites: one SAR per collected rewrite value, expanding {{ .Value }} in resource field templates.
