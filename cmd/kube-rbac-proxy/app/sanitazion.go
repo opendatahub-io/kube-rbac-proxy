@@ -34,7 +34,7 @@ var tokenReviewRE = regexp.MustCompile(`"kind"\s*:\s*"TokenReview"`)
 // (truncated bodies, bodies embedded in larger messages). The value portion
 // is deliberately unanchored at the end so truncated values without a
 // closing quote are still masked.
-var tokenFieldRE = regexp.MustCompile(`"token"\s*:\s*"[^"]*`)
+var tokenFieldRE = regexp.MustCompile(`"token"\s*:\s*"(?:[^"\\]|\\.)*`)
 
 // jwtRE matches signed-JWT-shaped values regardless of surrounding
 // serialization: three dot-separated base64url segments where the first two

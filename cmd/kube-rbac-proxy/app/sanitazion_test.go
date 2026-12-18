@@ -237,6 +237,23 @@ func TestSanitizeArgsMasksOpaqueTokenInTruncatedBody(t *testing.T) {
 	}
 }
 
+// TestSanitizeArgsMasksEscapedQuoteTokenInTruncatedBody verifies that a
+// token value containing a backslash-escaped quote is masked fully on the
+// truncated/embedded path; the field matcher must not stop at the escaped
+// quote and leak the tail of the credential.
+func TestSanitizeArgsMasksEscapedQuoteTokenInTruncatedBody(t *testing.T) {
+	escaped := "sha256~Ab\\\"CdEf1234 [truncated 20 chars]"
+	truncated := `{"kind":"TokenReview","spec":{"token":"` + escaped
+	got := sanitizeArgs([]interface{}{truncated})
+	s := got[0].(string)
+	if strings.Contains(s, "sha256") {
+		t.Errorf("escaped-quote token tail leaked: %s", s)
+	}
+	if !strings.Contains(s, `"token":"`+maskedToken) {
+		t.Errorf("expected fully masked token field, got: %s", s)
+	}
+}
+
 func TestFilterSRedactsTokenInMessage(t *testing.T) {
 	sf := &SanitizingFilter{}
 	msg, kv := sf.FilterS("authentication failed for "+testJWT, []interface{}{"user", "alice"})
