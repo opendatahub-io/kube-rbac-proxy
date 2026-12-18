@@ -175,6 +175,9 @@ func TestValidateUpstreamClientCertPair(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			o := NewProxyRunOptions()
+			// Initialize the flagset; Validate dereferences it via
+			// validateDisabledFlags.
+			_ = o.Flags()
 			o.TLS.UpstreamClientCertFile = tc.certFile
 			o.TLS.UpstreamClientKeyFile = tc.keyFile
 			err := o.Validate()
