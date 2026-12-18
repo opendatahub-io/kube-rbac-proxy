@@ -557,11 +557,13 @@ func TestValidateAuthorizationConfig_mappingResourceBudget(t *testing.T) {
 
 func TestValidateAuthorizationConfig_NormalizedPathOverlap(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		first     string
-		second    string
-		sameRules bool
-		wantError bool
+		name              string
+		first             string
+		second            string
+		sameRules         bool
+		firstMethod       string
+		namespaceTemplate string
+		wantError         bool
 	}{
 		{name: "normalized capture before literal", first: "/reports/{team}/", second: "/reports/books", wantError: true},
 		{name: "normalized literal before capture", first: "reports/books", second: "/reports/{team}", wantError: true},
@@ -571,10 +573,17 @@ func TestValidateAuthorizationConfig_NormalizedPathOverlap(t *testing.T) {
 		{name: "disjoint normalized pattern", first: "/reports/{team}/", second: "/collections/books"},
 		{name: "wildcard does not overlap root", first: "/*/", second: "/"},
 		{name: "overlap with identical rules and bindings", first: "/reports/*/", second: "/reports/books", sameRules: true},
+		{name: "overlap with equivalent method spelling", first: "/reports/*/", second: "/reports/books", sameRules: true, firstMethod: "post"},
+		{name: "overlap with unused capture", first: "/reports/{team}/", second: "/reports/books", sameRules: true},
+		{name: "overlap with different capture positions", first: "/reports/{team}/summary/", second: "/reports/books/{team}", sameRules: true, namespaceTemplate: "{{ .PathParams.team }}", wantError: true},
+		{name: "overlap with different whole-map bindings", first: "/reports/{team}/", second: "/reports/books", sameRules: true, namespaceTemplate: "{{ printf \"%v\" .PathParams }}", wantError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := testFormat2Config(tc.first, SubjectAccessReviewRewrites{}, "")
-			second := testFormat2Config(tc.second, SubjectAccessReviewRewrites{}, "").Endpoints[0]
+			cfg := testFormat2Config(tc.first, SubjectAccessReviewRewrites{}, tc.namespaceTemplate)
+			if tc.firstMethod != "" {
+				cfg.Endpoints[0].Mappings[0].Methods = []string{tc.firstMethod}
+			}
+			second := testFormat2Config(tc.second, SubjectAccessReviewRewrites{}, tc.namespaceTemplate).Endpoints[0]
 			if !tc.sameRules {
 				second.Mappings[0].Methods = []string{http.MethodGet}
 			}
@@ -1019,6 +1028,48 @@ func TestEndpointAttributesFromRequest_RejectsUnresolvedTemplateNamespace(t *tes
 	}
 }
 
+func TestEndpointAttributesFromRequest_EmptyNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rewrites SubjectAccessReviewRewrites
+		template string
+		wantErr  bool
+	}{
+		{
+			name:     "header template resolves empty",
+			rewrites: SubjectAccessReviewRewrites{ByHTTPHeader: &HTTPHeaderRewriteConfig{Name: "X-Scope"}},
+			template: `{{ if eq .FromHeader "team" }}books{{ end }}`,
+			wantErr:  true,
+		},
+		{
+			name:     "query template resolves empty",
+			rewrites: SubjectAccessReviewRewrites{ByQueryParameter: &QueryParameterRewriteConfig{Name: "scope"}},
+			template: `{{ if eq .FromQueryString "team" }}books{{ end }}`,
+			wantErr:  true,
+		},
+		{name: "namespace omitted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testFormat2Config("/reports", tc.rewrites, tc.template)
+			cfg.PrepareEndpoints()
+			req := httptest.NewRequest(http.MethodPost, "/reports?scope=books", nil)
+			req.Header.Set("X-Scope", "books")
+
+			attrs, matched, err := EndpointAttributesFromRequest(testUser("u"), req, cfg)
+			if !matched {
+				t.Fatal("expected endpoint match")
+			}
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "resourceAttributes.namespace") || len(attrs) != 0 {
+					t.Fatalf("attrs=%v, err=%v; want namespace error and no records", attrs, err)
+				}
+			} else if err != nil || len(attrs) != 1 || attrs[0].GetNamespace() != "" {
+				t.Fatalf("attrs=%v, err=%v; want one record without a namespace", attrs, err)
+			}
+		})
+	}
+}
+
 func TestEndpointAttributesFromRequest_InvalidResourceAttributesTemplate(t *testing.T) {
 	cfg := &Config{
 		Endpoints: []Endpoint{{
@@ -1170,8 +1221,8 @@ func TestEndpointAttributesFromRequest_PathDoesNotPopulateValue(t *testing.T) {
 				Methods: []string{"get"},
 				Resources: []EndpointResourceRule{{
 					ResourceAttributes: ResourceAttributes{
-						Namespace: "{{.Value}}",
-						Resource:  "pods",
+						Name:     "{{.Value}}",
+						Resource: "pods",
 					},
 				}},
 			}},
@@ -1188,8 +1239,8 @@ func TestEndpointAttributesFromRequest_PathDoesNotPopulateValue(t *testing.T) {
 		t.Fatal("expected match")
 	}
 	rec := attrs[0].(authorizer.AttributesRecord)
-	if rec.Namespace != "" {
-		t.Fatalf("Namespace=%q, want empty because .Value is reserved for rewrites", rec.Namespace)
+	if rec.Name != "" {
+		t.Fatalf("Name=%q, want empty because .Value is reserved for rewrites", rec.Name)
 	}
 }
 

@@ -306,10 +306,7 @@ func ValidateAuthorizationConfig(cfg *Config) error {
 		// Identical-shape duplicates are harmless; different rules would flip which entry matches.
 		shape := endpointShape(normalized)
 		if previous, exists := shapes[shape]; exists {
-			currentMappings, currentUsesBindings := comparableMappings(endpoint.Mappings, positions)
-			previousMappings, previousUsesBindings := comparableMappings(cfg.Endpoints[previous.endpointIndex].Mappings, previous.positions)
-			if ((currentUsesBindings || previousUsesBindings) && !reflect.DeepEqual(positions, previous.positions)) ||
-				!reflect.DeepEqual(currentMappings, previousMappings) {
+			if !equivalentEndpointRules(endpoint, positions, cfg.Endpoints[previous.endpointIndex], previous.positions) {
 				return fmt.Errorf(
 					"authorization.endpoints[%d] (path %q): matches the same paths as authorization.endpoints[%d] (path %q) with different rules; only the first entry would ever match",
 					endpointIndex, endpoint.Path, previous.endpointIndex, cfg.Endpoints[previous.endpointIndex].Path,
@@ -331,8 +328,7 @@ func ValidateAuthorizationConfig(cfg *Config) error {
 			}
 			earlier := shapes[earlierShape]
 			previous := cfg.Endpoints[earlier.endpointIndex]
-			if reflect.DeepEqual(endpoint.Mappings, previous.Mappings) &&
-				reflect.DeepEqual(positions, earlier.positions) {
+			if equivalentEndpointRules(endpoint, positions, previous, earlier.positions) {
 				continue
 			}
 			return fmt.Errorf(
@@ -376,6 +372,15 @@ func endpointShapesOverlap(first, second string) bool {
 		return false
 	}
 	return true
+}
+
+func equivalentEndpointRules(first Endpoint, firstPositions map[string]int, second Endpoint, secondPositions map[string]int) bool {
+	firstMappings, firstUsesBindings := comparableMappings(first.Mappings, firstPositions)
+	secondMappings, secondUsesBindings := comparableMappings(second.Mappings, secondPositions)
+	if (firstUsesBindings || secondUsesBindings) && !reflect.DeepEqual(firstPositions, secondPositions) {
+		return false
+	}
+	return reflect.DeepEqual(firstMappings, secondMappings)
 }
 
 // comparableMappings compares the first mapping selected for each method.
@@ -650,11 +655,7 @@ func expandEndpointResourceField(fieldName, templateString string, templateData 
 		return "", fmt.Errorf("resourceAttributes.%s: execute template %q: %w", fieldName, templateString, err)
 	}
 	if fieldName == "namespace" && output.Len() == 0 {
-		var analysis captureTemplate
-		analysis.visit(tmpl.Root, true)
-		if analysis.usesBindings || len(analysis.refs) != 0 {
-			return "", fmt.Errorf("resourceAttributes.namespace: path capture template resolved to an empty namespace")
-		}
+		return "", fmt.Errorf("resourceAttributes.namespace: template resolved to an empty namespace")
 	}
 	return output.String(), nil
 }
