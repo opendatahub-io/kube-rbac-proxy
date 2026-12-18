@@ -139,27 +139,28 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 
 	// Format1 with rewrites: one SAR per collected rewrite value, expanding {{ .Value }} in resource field templates.
 	for _, param := range params {
-		namespace, err := templateWithValue(n.authzConfig.ResourceAttributes.Namespace, param)
+		ra := n.authzConfig.ResourceAttributes
+		namespace, err := executeRewriteTemplate(ra.CachedTemplates, ra.Namespace, "namespace", param)
 		if err != nil {
 			return nil, err
 		}
-		apiGroup, err := templateWithValue(n.authzConfig.ResourceAttributes.APIGroup, param)
+		apiGroup, err := executeRewriteTemplate(ra.CachedTemplates, ra.APIGroup, "apiGroup", param)
 		if err != nil {
 			return nil, err
 		}
-		apiVersion, err := templateWithValue(n.authzConfig.ResourceAttributes.APIVersion, param)
+		apiVersion, err := executeRewriteTemplate(ra.CachedTemplates, ra.APIVersion, "apiVersion", param)
 		if err != nil {
 			return nil, err
 		}
-		resource, err := templateWithValue(n.authzConfig.ResourceAttributes.Resource, param)
+		resource, err := executeRewriteTemplate(ra.CachedTemplates, ra.Resource, "resource", param)
 		if err != nil {
 			return nil, err
 		}
-		subresource, err := templateWithValue(n.authzConfig.ResourceAttributes.Subresource, param)
+		subresource, err := executeRewriteTemplate(ra.CachedTemplates, ra.Subresource, "subresource", param)
 		if err != nil {
 			return nil, err
 		}
-		name, err := templateWithValue(n.authzConfig.ResourceAttributes.Name, param)
+		name, err := executeRewriteTemplate(ra.CachedTemplates, ra.Name, "name", param)
 		if err != nil {
 			return nil, err
 		}
@@ -179,17 +180,24 @@ func (n krpAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http
 	return allAttrs, nil
 }
 
-func templateWithValue(templateString, value string) (string, error) {
-	// The value is deliberately excluded from error messages: rewrite sources
-	// can carry credentials (e.g. Authorization headers), and logging it
-	// would leak secrets (CWE-532).
-	tmpl, err := template.New("valueTemplate").Parse(templateString)
-	if err != nil {
-		return "", fmt.Errorf("failed to parse template: %w", err)
+// executeRewriteTemplate expands a Format1 resourceAttributes template with a
+// rewrite value. Templates are parsed once at config load by
+// ValidateFormat1Templates and cached; if the cache is empty (validation was
+// skipped) the template is parsed here. The rewrite value is deliberately
+// excluded from error messages: rewrite sources can carry credentials (e.g.
+// Authorization headers), and logging it would leak secrets (CWE-532).
+func executeRewriteTemplate(cache map[string]*template.Template, templateString, fieldName, value string) (string, error) {
+	tmpl, ok := cache[templateString]
+	if !ok {
+		var err error
+		tmpl, err = template.New("valueTemplate").Parse(templateString)
+		if err != nil {
+			return "", fmt.Errorf("resourceAttributes.%s: failed to parse template: %w", fieldName, err)
+		}
 	}
 	out := bytes.NewBuffer(nil)
 	if err := tmpl.Execute(out, struct{ Value string }{Value: value}); err != nil {
-		return "", fmt.Errorf("failed to execute template: %w", err)
+		return "", fmt.Errorf("resourceAttributes.%s: failed to execute template: %w", fieldName, err)
 	}
 	return out.String(), nil
 }

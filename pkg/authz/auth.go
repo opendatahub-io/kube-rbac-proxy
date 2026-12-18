@@ -71,6 +71,10 @@ type ResourceAttributes struct {
 	Subresource string `json:"subresource,omitempty"`
 	Name        string `json:"name,omitempty"`
 	Verb        string `json:"verb,omitempty"`
+
+	// CachedTemplates stores parsed templates keyed by the original template
+	// string. Populated by ValidateFormat1Templates. json:"-" prevents serialization.
+	CachedTemplates map[string]*template.Template `json:"-"`
 }
 
 // StaticAuthorizationConfig describes what is needed to specify a static
@@ -233,9 +237,14 @@ func ValidateFormat1Templates(cfg *Config) error {
 		if f.value == "" {
 			continue
 		}
-		if _, err := template.New("valueTemplate").Parse(f.value); err != nil {
+		tmpl, err := template.New("valueTemplate").Parse(f.value)
+		if err != nil {
 			return fmt.Errorf("authorization.resourceAttributes.%s: invalid template: %w", f.name, err)
 		}
+		if ra.CachedTemplates == nil {
+			ra.CachedTemplates = make(map[string]*template.Template)
+		}
+		ra.CachedTemplates[f.value] = tmpl
 	}
 	return nil
 }
