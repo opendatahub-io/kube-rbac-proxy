@@ -92,9 +92,15 @@ func sanitizeString(str string) string {
 		}
 		// Not a re-serializable standalone TokenReview body (truncated at a
 		// verbosity limit, or embedded in a larger message): mask token
-		// fields and JWT-shaped values in place so surrounding diagnostic
-		// content is preserved.
-		return maskTokenFields(redactTokens(str))
+		// fields, JWT-shaped values, and any echo of the credential in other
+		// fields (e.g. status.error) in place, so surrounding diagnostic
+		// content is preserved. The credential must be extracted before the
+		// token field is masked, otherwise it is destroyed first.
+		out := redactTokens(str)
+		if tok, ok := extractTokenValue(str); ok {
+			out = replaceAllCredentialForms(out, tok)
+		}
+		return maskTokenFields(out)
 	}
 	return redactTokens(str)
 }
@@ -111,6 +117,44 @@ func redactTokens(s string) string {
 // fields.
 func maskTokenFields(s string) string {
 	return tokenFieldRE.ReplaceAllString(s, `"token":"`+maskedToken)
+}
+
+// tokenValueRE captures the raw (still JSON-escaped) value of a "token"
+// field, escape-aware so escaped quotes inside the value do not terminate the
+// match.
+var tokenValueRE = regexp.MustCompile(`"token"\s*:\s*"((?:[^"\\]|\\.)*)`)
+
+// extractTokenValue returns the decoded credential carried in a "token"
+// field. For values truncated mid-escape it falls back to the raw escaped
+// form, which still matches its own occurrences in the text.
+func extractTokenValue(s string) (string, bool) {
+	m := tokenValueRE.FindStringSubmatch(s)
+	if m == nil || m[1] == "" {
+		return "", false
+	}
+	var decoded string
+	if err := json.Unmarshal([]byte(`"`+m[1]+`"`), &decoded); err == nil {
+		return decoded, true
+	}
+	return m[1], true
+}
+
+// replaceAllCredentialForms replaces every occurrence of the credential,
+// both raw and JSON-escaped, with the masked placeholder. The escaped form
+// must be built with the same encoder settings as the output
+// (SetEscapeHTML(false)), otherwise a credential mixing HTML-sensitive and
+// JSON-escaped characters (e.g. tok<en"quote) matches none of the
+// representations and survives verbatim.
+func replaceAllCredentialForms(s, credential string) string {
+	s = strings.ReplaceAll(s, credential, maskedToken)
+	var escBuf strings.Builder
+	escEnc := json.NewEncoder(&escBuf)
+	escEnc.SetEscapeHTML(false)
+	if err := escEnc.Encode(credential); err == nil {
+		escaped := strings.TrimSuffix(escBuf.String(), "\n")
+		s = strings.ReplaceAll(s, escaped[1:len(escaped)-1], maskedToken)
+	}
+	return s
 }
 
 // maskTokenInLog re-serializes a standalone TokenReview body with its
@@ -140,24 +184,11 @@ func maskTokenInLog(logStr string) (string, bool) {
 	}
 	// Other retained string fields (e.g. status.error) can repeat the token,
 	// including opaque non-JWT values no shape-based rule would catch: the
-	// exact credential string is replaced wherever it appears in the output.
-	// The JSON-escaped form is replaced too, since credentials containing
-	// quotes or backslashes appear escaped in the encoded output and the
-	// decoded form would not match them.
+	// exact credential string is replaced wherever it appears in the output,
+	// in both raw and JSON-escaped form.
 	out := redactTokens(buf.String())
 	if originalToken != "" {
-		out = strings.ReplaceAll(out, originalToken, maskedToken)
-		// The escaped form must be built with the same encoder settings as
-		// the output (SetEscapeHTML(false)), otherwise a credential mixing
-		// HTML-sensitive and JSON-escaped characters (e.g. tok<en"quote)
-		// matches none of the representations and survives verbatim.
-		var escBuf strings.Builder
-		escEnc := json.NewEncoder(&escBuf)
-		escEnc.SetEscapeHTML(false)
-		if err := escEnc.Encode(originalToken); err == nil {
-			escaped := strings.TrimSuffix(escBuf.String(), "\n")
-			out = strings.ReplaceAll(out, escaped[1:len(escaped)-1], maskedToken)
-		}
+		out = replaceAllCredentialForms(out, originalToken)
 	}
 	return out, true
 }

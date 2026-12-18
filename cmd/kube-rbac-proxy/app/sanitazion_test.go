@@ -105,6 +105,32 @@ func TestSanitizeArgsSkipsNonStringValues(t *testing.T) {
 	}
 }
 
+// TestSanitizeStringMasksEmbeddedOpaqueTokenEcho verifies that the fallback
+// path (TokenReview embedded in a larger message) removes echoes of the
+// opaque credential from other fields, not just the token field itself.
+func TestSanitizeStringMasksEmbeddedOpaqueTokenEcho(t *testing.T) {
+	const token = "sha256~AbCdEf123456789012345678901234567890"
+	input := `response body: {"kind":"TokenReview","spec":{"token":"` + token + `"},"status":{"error":"rejected ` + token + `"}}`
+	got := sanitizeString(input)
+	if strings.Contains(got, token) {
+		t.Fatalf("opaque credential remains in sanitized output: %s", got)
+	}
+	if !strings.Contains(got, "response body:") {
+		t.Fatal("surrounding diagnostic content was lost")
+	}
+}
+
+// TestSanitizeStringMasksEscapedEchoInTruncatedBody verifies the fallback
+// path when both the token field and its echo precede a truncation cut.
+func TestSanitizeStringMasksEscapedEchoInTruncatedBody(t *testing.T) {
+	const token = "sha256~AbCdEf123456789012345678901234567890"
+	input := `{"kind":"TokenReview","spec":{"token":"` + token + `"},"status":{"error":"rejected ` + token + `" [truncated 40 chars]`
+	got := sanitizeString(input)
+	if strings.Contains(got, token) {
+		t.Fatalf("opaque credential echo remains in truncated body: %s", got)
+	}
+}
+
 func TestSanitizingFilterMethodsShareSanitization(t *testing.T) {
 	sf := &SanitizingFilter{}
 	tokenArg := "auth error " + testJWT
