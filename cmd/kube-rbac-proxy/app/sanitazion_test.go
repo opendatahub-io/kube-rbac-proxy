@@ -246,7 +246,7 @@ func TestSanitizeArgsMasksEscapedQuoteTokenInTruncatedBody(t *testing.T) {
 	truncated := `{"kind":"TokenReview","spec":{"token":"` + escaped
 	got := sanitizeArgs([]interface{}{truncated})
 	s := got[0].(string)
-	if strings.Contains(s, "sha256") {
+	if strings.Contains(s, "sha256") || strings.Contains(s, "CdEf1234") {
 		t.Errorf("escaped-quote token tail leaked: %s", s)
 	}
 	if !strings.Contains(s, `"token":"`+maskedToken) {
