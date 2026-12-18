@@ -139,12 +139,14 @@ func extractTokenValue(s string) (string, bool) {
 	return m[1], true
 }
 
-// replaceAllCredentialForms replaces every occurrence of the credential,
-// both raw and JSON-escaped, with the masked placeholder. The escaped form
-// must be built with the same encoder settings as the output
-// (SetEscapeHTML(false)), otherwise a credential mixing HTML-sensitive and
-// JSON-escaped characters (e.g. tok<en"quote) matches none of the
-// representations and survives verbatim.
+// replaceAllCredentialForms replaces every occurrence of the credential in
+// every serialized form with the masked placeholder: the raw decoded string,
+// the JSON-escaped form built with the output's encoder settings
+// (SetEscapeHTML(false)), and the HTML-escaping form produced by the default
+// json.Marshal (e.g. \u003c for <), which is what a producer serializing
+// with default settings would have embedded in the text. Without all three,
+// a credential mixing HTML-sensitive and JSON-escaped characters matches
+// none of the representations and survives verbatim.
 func replaceAllCredentialForms(s, credential string) string {
 	s = strings.ReplaceAll(s, credential, maskedToken)
 	var escBuf strings.Builder
@@ -153,6 +155,9 @@ func replaceAllCredentialForms(s, credential string) string {
 	if err := escEnc.Encode(credential); err == nil {
 		escaped := strings.TrimSuffix(escBuf.String(), "\n")
 		s = strings.ReplaceAll(s, escaped[1:len(escaped)-1], maskedToken)
+	}
+	if encoded, err := json.Marshal(credential); err == nil {
+		s = strings.ReplaceAll(s, string(encoded[1:len(encoded)-1]), maskedToken)
 	}
 	return s
 }

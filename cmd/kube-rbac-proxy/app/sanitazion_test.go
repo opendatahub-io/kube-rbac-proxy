@@ -131,6 +131,21 @@ func TestSanitizeStringMasksEscapedEchoInTruncatedBody(t *testing.T) {
 	}
 }
 
+// TestSanitizeStringMasksHTMLEscapedCredentialEcho verifies that the
+// fallback path masks the credential in its HTML-escaped JSON form
+// (\u003c), which a producer serializing with default json.Marshal settings
+// would embed in the text while extraction decodes it to the raw character.
+func TestSanitizeStringMasksHTMLEscapedCredentialEcho(t *testing.T) {
+	input := `response body: {"kind":"TokenReview","spec":{"token":"opaque\u003ccredential"},"status":{"error":"rejected opaque\u003ccredential"}}`
+	got := sanitizeString(input)
+	if strings.Contains(got, "opaque") {
+		t.Fatalf("HTML-escaped credential echo remains: %s", got)
+	}
+	if !strings.Contains(got, "response body:") {
+		t.Fatal("surrounding diagnostic content was lost")
+	}
+}
+
 func TestSanitizingFilterMethodsShareSanitization(t *testing.T) {
 	sf := &SanitizingFilter{}
 	tokenArg := "auth error " + testJWT
