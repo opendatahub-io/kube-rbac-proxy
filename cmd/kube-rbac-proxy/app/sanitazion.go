@@ -140,9 +140,15 @@ func maskTokenInLog(logStr string) (string, bool) {
 	// Other retained string fields (e.g. status.error) can repeat the token,
 	// including opaque non-JWT values no shape-based rule would catch: the
 	// exact credential string is replaced wherever it appears in the output.
+	// The JSON-escaped form is replaced too, since credentials containing
+	// quotes or backslashes appear escaped in the encoded output and the
+	// decoded form would not match them.
 	out := redactTokens(buf.String())
 	if originalToken != "" {
 		out = strings.ReplaceAll(out, originalToken, maskedToken)
+		if encodedToken, err := json.Marshal(originalToken); err == nil {
+			out = strings.ReplaceAll(out, string(encodedToken[1:len(encodedToken)-1]), maskedToken)
+		}
 	}
 	return out, true
 }

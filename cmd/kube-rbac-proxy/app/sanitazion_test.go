@@ -178,6 +178,27 @@ func TestMaskTokenInLogMasksOpaqueTokenInStatusError(t *testing.T) {
 	}
 }
 
+// TestMaskTokenInLogMasksEscapedCredential verifies that credentials
+// containing characters JSON escapes (quotes, backslashes) are masked in
+// retained fields, where they appear in escaped form.
+func TestMaskTokenInLogMasksEscapedCredential(t *testing.T) {
+	// The escaped credential as it would appear inside a JSON string value.
+	escaped := `opaque\"credential\\with\\backslashes`
+	// The raw credential, unescaped, as it arrives in spec.token.
+	raw := "opaque\"credential\\with\\backslashes"
+	body := `{"kind":"TokenReview","apiVersion":"authentication.k8s.io/v1","spec":{"token":"` + escaped + `"},"status":{"authenticated":false,"error":"invalid token ` + escaped + ` provided"}}`
+	got, ok := maskTokenInLog(body)
+	if !ok {
+		t.Fatal("expected standalone TokenReview to be re-serialized")
+	}
+	if strings.Contains(got, escaped) {
+		t.Errorf("escaped credential in status.error not masked: %s", got)
+	}
+	if strings.Contains(got, raw) {
+		t.Errorf("raw credential visible in output: %s", got)
+	}
+}
+
 // TestRedactTokensMasksEmptyClaimsPayload verifies that JWTs with the e30
 // (empty object, {}) payload and other short payload segments are masked.
 func TestRedactTokensMasksEmptyClaimsPayload(t *testing.T) {
