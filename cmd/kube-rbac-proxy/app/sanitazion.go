@@ -17,67 +17,90 @@ limitations under the License.
 package app
 
 import (
-	"bytes"
 	"encoding/json"
+	"regexp"
 	"strings"
 
 	v1 "k8s.io/api/authentication/v1"
 )
+
+// tokenReviewRE matches a TokenReview kind marker in JSON, tolerant of
+// whitespace between tokens ("kind":"TokenReview", "kind": "TokenReview",
+// indented serialization).
+var tokenReviewRE = regexp.MustCompile(`"kind"\s*:\s*"TokenReview"`)
+
+// jwtRE matches token-shaped values (signed JWTs: three dot-separated
+// base64url segments) regardless of the surrounding serialization. JWT
+// headers always start with {"alg":... which encodes to "eyJ...".
+var jwtRE = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*`)
+
+const maskedToken = "<masked>"
 
 // SanitizingFilter implements the LogFilter interface from klog with custom functions to detect and mask tokens.
 type SanitizingFilter struct{}
 
 // Filter is the filter function for non-formatting logging functions of klog.
 func (sf *SanitizingFilter) Filter(args []interface{}) []interface{} {
-	for i, v := range args {
-		if strValue, ok := v.(string); ok {
-			if strings.Contains(strValue, `"kind":"TokenReview"`) {
-				args[i] = maskTokenInLog(strValue)
-			}
-		}
-	}
-	return args
+	return sanitizeArgs(args)
 }
 
 // FilterF is the filter function for formatting logging functions of klog.
 func (sf *SanitizingFilter) FilterF(format string, args []interface{}) (string, []interface{}) {
-	for i, v := range args {
-		if strValue, ok := v.(string); ok {
-			if strings.Contains(strValue, `"kind":"TokenReview"`) {
-				args[i] = maskTokenInLog(strValue)
-			}
-		}
-	}
-	return format, args
+	return format, sanitizeArgs(args)
 }
 
 // FilterS is the filter function for structured logging functions of klog.
 func (sf *SanitizingFilter) FilterS(msg string, keysAndValues []interface{}) (string, []interface{}) {
-	for i, v := range keysAndValues {
-		if strValue, ok := v.(string); ok {
-			if strings.Contains(strValue, `"kind":"TokenReview"`) {
-				keysAndValues[i] = maskTokenInLog(strValue)
-			}
-		}
-	}
-	return msg, keysAndValues
+	return msg, sanitizeArgs(keysAndValues)
 }
 
-func maskTokenInLog(logStr string) string {
+// sanitizeArgs redacts token-shaped values from every string argument,
+// regardless of how the surrounding content is serialized. Detection is
+// decoupled from client-go's serialization and call shapes: a JWT anywhere in
+// a logged string is masked, and a TokenReview body (compact or indented) is
+// re-serialized with its token field masked.
+func sanitizeArgs(args []interface{}) []interface{} {
+	for i, v := range args {
+		str, ok := v.(string)
+		if !ok {
+			continue
+		}
+		if tokenReviewRE.MatchString(str) {
+			if masked, err := maskTokenInLog(str); err == nil {
+				args[i] = masked
+				continue
+			}
+		}
+		args[i] = redactTokens(str)
+	}
+	return args
+}
+
+// redactTokens masks token-shaped values (signed JWTs) found anywhere in the
+// string, including inside indented JSON, error strings, and Go struct
+// renderings.
+func redactTokens(s string) string {
+	return jwtRE.ReplaceAllString(s, maskedToken)
+}
+
+func maskTokenInLog(logStr string) (string, error) {
 	var tokenReview v1.TokenReview
 	if err := json.Unmarshal([]byte(logStr), &tokenReview); err != nil {
-		return "<log content masked due to unmarshal failure>"
+		// Not a standalone TokenReview body (e.g. embedded in a larger
+		// message): fall back to shape-based redaction so the token is
+		// masked precisely instead of blanket-suppressing the log line.
+		return redactTokens(logStr), nil
 	}
 
 	if tokenReview.Spec.Token != "" {
-		tokenReview.Spec.Token = "<masked>"
+		tokenReview.Spec.Token = maskedToken
 	}
 
-	var buf bytes.Buffer
+	var buf strings.Builder
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(tokenReview); err != nil {
-		return "<log content masked due to encoding failure>"
+		return "", err
 	}
-	return buf.String()
+	return buf.String(), nil
 }
