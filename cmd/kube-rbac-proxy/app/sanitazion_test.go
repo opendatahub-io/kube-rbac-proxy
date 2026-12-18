@@ -163,6 +163,34 @@ func TestMaskTokenInLogMasksTokenInStatusError(t *testing.T) {
 	}
 }
 
+func TestMaskTokenInLogMasksOpaqueTokenInStatusError(t *testing.T) {
+	opaque := "sha256~AbCdEf123456789012345678901234567890"
+	body := `{"kind":"TokenReview","apiVersion":"authentication.k8s.io/v1","spec":{"token":"` + opaque + `"},"status":{"authenticated":false,"error":"invalid token ` + opaque + ` provided"}}`
+	got, ok := maskTokenInLog(body)
+	if !ok {
+		t.Fatal("expected standalone TokenReview to be re-serialized")
+	}
+	if strings.Contains(got, opaque) {
+		t.Errorf("opaque token repeated in status.error not masked: %s", got)
+	}
+	if !strings.Contains(got, maskedToken) {
+		t.Errorf("expected masked placeholder, got: %s", got)
+	}
+}
+
+// TestRedactTokensMasksEmptyClaimsPayload verifies that JWTs with the e30
+// (empty object, {}) payload and other short payload segments are masked.
+func TestRedactTokensMasksEmptyClaimsPayload(t *testing.T) {
+	short := "eyJhbGciOiJSUzI1NiIsImtpZCI6ImtleTEyMzQ1NiJ9.e30.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	got := redactTokens("auth error " + short)
+	if strings.Contains(got, short) {
+		t.Errorf("short-payload JWT not masked: %s", got)
+	}
+	if !strings.Contains(got, maskedToken) {
+		t.Errorf("expected masked placeholder, got: %s", got)
+	}
+}
+
 func TestSanitizeArgsPreservesNestedTokenReviewDocument(t *testing.T) {
 	doc := `{"level":"info","msg":"request body","object":{"kind":"TokenReview","spec":{"token":"` + testJWT + `"}}}`
 	got := sanitizeArgs([]interface{}{doc})

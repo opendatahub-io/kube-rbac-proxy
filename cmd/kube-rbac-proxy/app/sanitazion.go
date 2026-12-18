@@ -44,7 +44,7 @@ var tokenFieldRE = regexp.MustCompile(`"token"\s*:\s*"[^"]*`)
 // the first segment keeps ordinary text from matching. The third segment is
 // required non-empty (signed JWTs carry a signature; unsigned ones carry
 // at least an empty-looking but present segment, which still matches the *).
-var jwtRE = regexp.MustCompile(`ey[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+`)
+var jwtRE = regexp.MustCompile(`ey[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]+`)
 
 const maskedToken = "<masked>"
 
@@ -128,6 +128,7 @@ func maskTokenInLog(logStr string) (string, bool) {
 		return "", false
 	}
 
+	originalToken := tokenReview.Spec.Token
 	tokenReview.Spec.Token = maskedToken
 
 	var buf strings.Builder
@@ -136,7 +137,12 @@ func maskTokenInLog(logStr string) (string, bool) {
 	if err := encoder.Encode(tokenReview); err != nil {
 		return "", false
 	}
-	// Other retained string fields (e.g. status.error) can carry the token
-	// verbatim; redact those too.
-	return maskTokenFields(redactTokens(buf.String())), true
+	// Other retained string fields (e.g. status.error) can repeat the token,
+	// including opaque non-JWT values no shape-based rule would catch: the
+	// exact credential string is replaced wherever it appears in the output.
+	out := redactTokens(buf.String())
+	if originalToken != "" {
+		out = strings.ReplaceAll(out, originalToken, maskedToken)
+	}
+	return out, true
 }
