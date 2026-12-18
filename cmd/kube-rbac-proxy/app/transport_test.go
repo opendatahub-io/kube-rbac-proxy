@@ -704,7 +704,6 @@ func generateClientCert(t *testing.T) ([]byte, []byte, *x509.CertPool, error) {
 	return certPEM, privKeyPEM, caPool, nil
 }
 
-// TestInitTransportClientCertWithoutCA verifies that the client certificate is loaded even when the CA pool is nil (the exact regression path PR #57 fixes).
 func TestInitTransportClientCertWithoutCA(t *testing.T) {
 	certPath, keyPath := generateTestClientCert(t)
 	roundTripper, err := initTransport(nil, certPath, keyPath, 30*time.Second)
