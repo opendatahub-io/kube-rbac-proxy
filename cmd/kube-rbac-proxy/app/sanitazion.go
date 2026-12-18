@@ -38,13 +38,14 @@ var tokenFieldRE = regexp.MustCompile(`"token"\s*:\s*"(?:[^"\\]|\\.)*`)
 
 // jwtRE matches signed-JWT-shaped values regardless of surrounding
 // serialization: three dot-separated base64url segments where the first two
-// are substantial. The "ey" prefix covers compact JSON headers ("eyJ...",
-// base64 of `{"`) and headers with inter-token whitespace (e.g. "eyAi...",
-// base64 of `{ "`, permitted by RFC 7515 section 3); the minimum length on
-// the first segment keeps ordinary text from matching. The third segment is
-// required non-empty (signed JWTs carry a signature; unsigned ones carry
-// at least an empty-looking but present segment, which still matches the *).
-var jwtRE = regexp.MustCompile(`ey[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]+`)
+// are substantial. The "e[yw]" prefix covers compact JSON headers ("eyJ...",
+// base64 of `{"`) and headers with whitespace after the opening brace
+// (e.g. "eyAi..." for space, "ewk..."/"ewo..."/"ew0..." for tab, LF, CR,
+// permitted by RFC 7515 section 3 — the second encoded character is fully
+// determined by the byte after `{`); the minimum length on the first segment
+// keeps ordinary text from matching. The empty-signature trailing-dot form
+// matches too (the * allows the empty segment).
+var jwtRE = regexp.MustCompile(`e[yw][A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*`)
 
 const maskedToken = "<masked>"
 
@@ -146,8 +147,16 @@ func maskTokenInLog(logStr string) (string, bool) {
 	out := redactTokens(buf.String())
 	if originalToken != "" {
 		out = strings.ReplaceAll(out, originalToken, maskedToken)
-		if encodedToken, err := json.Marshal(originalToken); err == nil {
-			out = strings.ReplaceAll(out, string(encodedToken[1:len(encodedToken)-1]), maskedToken)
+		// The escaped form must be built with the same encoder settings as
+		// the output (SetEscapeHTML(false)), otherwise a credential mixing
+		// HTML-sensitive and JSON-escaped characters (e.g. tok<en"quote)
+		// matches none of the representations and survives verbatim.
+		var escBuf strings.Builder
+		escEnc := json.NewEncoder(&escBuf)
+		escEnc.SetEscapeHTML(false)
+		if err := escEnc.Encode(originalToken); err == nil {
+			escaped := strings.TrimSuffix(escBuf.String(), "\n")
+			out = strings.ReplaceAll(out, escaped[1:len(escaped)-1], maskedToken)
 		}
 	}
 	return out, true

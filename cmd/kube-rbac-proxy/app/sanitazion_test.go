@@ -137,18 +137,36 @@ func TestRedactTokensMasksAllOccurrences(t *testing.T) {
 }
 
 // TestRedactTokensMasksWhitespaceHeaderJWT verifies that JWTs whose header
-// contains whitespace (encoded starting "eyA...", permitted by RFC 7515
-// section 3) are also masked.
+// contains whitespace after the opening brace (space, tab, LF, CR — all
+// permitted by RFC 7515 section 3) are also masked. The second encoded
+// character differs per whitespace byte (space -> eyA, tab -> ewk, LF -> ewo,
+// CR -> ew0).
 func TestRedactTokensMasksWhitespaceHeaderJWT(t *testing.T) {
-	header := base64.RawURLEncoding.EncodeToString([]byte(`{ "alg":"RS256"}`))
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"kubernetes"}`))
-	wsJWT := header + "." + payload + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
-	if strings.HasPrefix(wsJWT, "eyJ") {
-		t.Fatalf("test vector unexpectedly compact: %s", wsJWT)
+	sig := "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	for _, ws := range []string{" ", "\t", "\n", "\r"} {
+		header := base64.RawURLEncoding.EncodeToString([]byte(`{` + ws + `"alg":"RS256"}`))
+		wsJWT := header + "." + payload + "." + sig
+		if strings.HasPrefix(wsJWT, "eyJ") {
+			t.Fatalf("test vector unexpectedly compact: %s", wsJWT)
+		}
+		got := redactTokens("auth error " + wsJWT)
+		if strings.Contains(got, wsJWT) {
+			t.Errorf("whitespace-header JWT (%q) not masked: %s", ws, got)
+		}
 	}
-	got := redactTokens("auth error " + wsJWT)
-	if strings.Contains(got, wsJWT) {
-		t.Errorf("whitespace-header JWT not masked: %s", got)
+}
+
+// TestRedactTokensMasksEmptySignatureTrailingDot verifies that the unsigned
+// trailing-dot serialization (header.payload.) is masked.
+func TestRedactTokensMasksEmptySignatureTrailingDot(t *testing.T) {
+	trailing := "eyJhbGciOiJSUzI1NiIsImtpZCI6ImtleTEyMzQ1NiJ9.e30."
+	got := redactTokens("auth error " + trailing)
+	if strings.Contains(got, "eyJhbGci") {
+		t.Errorf("trailing-dot JWT not masked: %s", got)
+	}
+	if !strings.Contains(got, maskedToken) {
+		t.Errorf("expected masked placeholder, got: %s", got)
 	}
 }
 
@@ -196,6 +214,25 @@ func TestMaskTokenInLogMasksEscapedCredential(t *testing.T) {
 	}
 	if strings.Contains(got, raw) {
 		t.Errorf("raw credential visible in output: %s", got)
+	}
+}
+
+// TestMaskTokenInLogMasksHTMLAndQuoteCredential verifies that a credential
+// mixing an HTML-sensitive character with a JSON-escaped character is masked
+// in retained fields. The escaped form must be built with the same encoder
+// settings (SetEscapeHTML(false)) as the output, otherwise no representation
+// matches and the credential survives verbatim.
+func TestMaskTokenInLogMasksHTMLAndQuoteCredential(t *testing.T) {
+	body := `{"kind":"TokenReview","apiVersion":"authentication.k8s.io/v1","spec":{"token":"tok<en\"quote"},"status":{"authenticated":false,"error":"invalid token tok<en\"quote given"}}`
+	got, ok := maskTokenInLog(body)
+	if !ok {
+		t.Fatal("expected standalone TokenReview to be re-serialized")
+	}
+	if strings.Contains(got, "tok<en") {
+		t.Errorf("HTML+quote credential not masked in retained field: %s", got)
+	}
+	if !strings.Contains(got, maskedToken) {
+		t.Errorf("expected masked placeholder, got: %s", got)
 	}
 }
 
