@@ -29,10 +29,22 @@ import (
 // indented serialization).
 var tokenReviewRE = regexp.MustCompile(`"kind"\s*:\s*"TokenReview"`)
 
-// jwtRE matches token-shaped values (signed JWTs: three dot-separated
-// base64url segments) regardless of the surrounding serialization. JWT
-// headers always start with {"alg":... which encodes to "eyJ...".
-var jwtRE = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*`)
+// tokenFieldRE matches a "token" field and its (possibly opaque) value, for
+// use in strings that carry a TokenReview marker but cannot be re-serialized
+// (truncated bodies, bodies embedded in larger messages). The value portion
+// is deliberately unanchored at the end so truncated values without a
+// closing quote are still masked.
+var tokenFieldRE = regexp.MustCompile(`"token"\s*:\s*"[^"]*`)
+
+// jwtRE matches signed-JWT-shaped values regardless of surrounding
+// serialization: three dot-separated base64url segments where the first two
+// are substantial. The "ey" prefix covers compact JSON headers ("eyJ...",
+// base64 of `{"`) and headers with inter-token whitespace (e.g. "eyAi...",
+// base64 of `{ "`, permitted by RFC 7515 section 3); the minimum length on
+// the first segment keeps ordinary text from matching. The third segment is
+// required non-empty (signed JWTs carry a signature; unsigned ones carry
+// at least an empty-looking but present segment, which still matches the *).
+var jwtRE = regexp.MustCompile(`ey[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]+`)
 
 const maskedToken = "<masked>"
 
@@ -50,8 +62,10 @@ func (sf *SanitizingFilter) FilterF(format string, args []interface{}) (string, 
 }
 
 // FilterS is the filter function for structured logging functions of klog.
+// The message itself is scanned too: tokens can be embedded in it (e.g.
+// klog.ErrorS(err, "authentication failed for "+token)).
 func (sf *SanitizingFilter) FilterS(msg string, keysAndValues []interface{}) (string, []interface{}) {
-	return msg, sanitizeArgs(keysAndValues)
+	return sanitizeString(msg), sanitizeArgs(keysAndValues)
 }
 
 // sanitizeArgs redacts token-shaped values from every string argument,
@@ -65,42 +79,64 @@ func sanitizeArgs(args []interface{}) []interface{} {
 		if !ok {
 			continue
 		}
-		if tokenReviewRE.MatchString(str) {
-			if masked, err := maskTokenInLog(str); err == nil {
-				args[i] = masked
-				continue
-			}
-		}
-		args[i] = redactTokens(str)
+		args[i] = sanitizeString(str)
 	}
 	return args
 }
 
-// redactTokens masks token-shaped values (signed JWTs) found anywhere in the
-// string, including inside indented JSON, error strings, and Go struct
-// renderings.
+func sanitizeString(str string) string {
+	if tokenReviewRE.MatchString(str) {
+		if masked, ok := maskTokenInLog(str); ok {
+			return masked
+		}
+		// Not a re-serializable standalone TokenReview body (truncated at a
+		// verbosity limit, or embedded in a larger message): mask token
+		// fields and JWT-shaped values in place so surrounding diagnostic
+		// content is preserved.
+		return maskTokenFields(redactTokens(str))
+	}
+	return redactTokens(str)
+}
+
+// redactTokens masks signed-JWT-shaped values found anywhere in the string,
+// including inside indented JSON, error strings, and Go struct renderings.
 func redactTokens(s string) string {
 	return jwtRE.ReplaceAllString(s, maskedToken)
 }
 
-func maskTokenInLog(logStr string) (string, error) {
+// maskTokenFields masks "token" field values, covering opaque bearer tokens
+// that have no JWT shape. Intended only for strings that carry a TokenReview
+// marker; applied to whole messages it could mask unrelated same-named
+// fields.
+func maskTokenFields(s string) string {
+	return tokenFieldRE.ReplaceAllString(s, `"token":"`+maskedToken)
+}
+
+// maskTokenInLog re-serializes a standalone TokenReview body with its
+// spec.token masked. It reports false when the input is not a standalone
+// TokenReview carrying a token: json.Unmarshal into v1.TokenReview ignores
+// unknown fields, so a larger JSON document with a nested TokenReview would
+// parse successfully; requiring the parsed Kind and a non-empty spec.token
+// keeps the re-serialization path from replacing such a document wholesale
+// and dropping its diagnostic content.
+func maskTokenInLog(logStr string) (string, bool) {
 	var tokenReview v1.TokenReview
 	if err := json.Unmarshal([]byte(logStr), &tokenReview); err != nil {
-		// Not a standalone TokenReview body (e.g. embedded in a larger
-		// message): fall back to shape-based redaction so the token is
-		// masked precisely instead of blanket-suppressing the log line.
-		return redactTokens(logStr), nil
+		return "", false
+	}
+	if tokenReview.Kind != "TokenReview" || tokenReview.Spec.Token == "" {
+		return "", false
 	}
 
-	if tokenReview.Spec.Token != "" {
-		tokenReview.Spec.Token = maskedToken
-	}
+	tokenReview.Spec.Token = maskedToken
 
 	var buf strings.Builder
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(tokenReview); err != nil {
-		return "", err
+		return "", false
 	}
-	return buf.String(), nil
+	// Other retained string fields (e.g. status.error) can carry the token
+	// verbatim; redact those too.
+	return maskTokenFields(redactTokens(buf.String())), true
 }

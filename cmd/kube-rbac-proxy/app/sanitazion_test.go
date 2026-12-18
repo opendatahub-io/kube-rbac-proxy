@@ -17,6 +17,7 @@ limitations under the License.
 package app
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -132,5 +133,80 @@ func TestRedactTokensMasksAllOccurrences(t *testing.T) {
 	}
 	if got != "first "+maskedToken+" middle "+maskedToken+" end" {
 		t.Errorf("unexpected redaction result: %s", got)
+	}
+}
+
+// TestRedactTokensMasksWhitespaceHeaderJWT verifies that JWTs whose header
+// contains whitespace (encoded starting "eyA...", permitted by RFC 7515
+// section 3) are also masked.
+func TestRedactTokensMasksWhitespaceHeaderJWT(t *testing.T) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{ "alg":"RS256"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"kubernetes"}`))
+	wsJWT := header + "." + payload + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV"
+	if strings.HasPrefix(wsJWT, "eyJ") {
+		t.Fatalf("test vector unexpectedly compact: %s", wsJWT)
+	}
+	got := redactTokens("auth error " + wsJWT)
+	if strings.Contains(got, wsJWT) {
+		t.Errorf("whitespace-header JWT not masked: %s", got)
+	}
+}
+
+func TestMaskTokenInLogMasksTokenInStatusError(t *testing.T) {
+	body := `{"kind":"TokenReview","apiVersion":"authentication.k8s.io/v1","spec":{"token":"` + testJWT + `"},"status":{"authenticated":false,"error":"token rejected: ` + testJWT + `"}}`
+	got, ok := maskTokenInLog(body)
+	if !ok {
+		t.Fatal("expected standalone TokenReview to be re-serialized")
+	}
+	if strings.Contains(got, testJWT) {
+		t.Errorf("token in status.error not masked: %s", got)
+	}
+}
+
+func TestSanitizeArgsPreservesNestedTokenReviewDocument(t *testing.T) {
+	doc := `{"level":"info","msg":"request body","object":{"kind":"TokenReview","spec":{"token":"` + testJWT + `"}}}`
+	got := sanitizeArgs([]interface{}{doc})
+	s := got[0].(string)
+	if strings.Contains(s, testJWT) {
+		t.Errorf("nested token not masked: %s", s)
+	}
+	if !strings.Contains(s, `"msg":"request body"`) {
+		t.Errorf("surrounding diagnostic content dropped: %s", s)
+	}
+}
+
+func TestSanitizeArgsMasksOpaqueTokenInTruncatedBody(t *testing.T) {
+	opaque := "sha256~AbCdEf123456789012345678901234567890"
+	truncated := `{"kind":"TokenReview","spec":{"token":"` + opaque + ` [truncated 40 chars]`
+	got := sanitizeArgs([]interface{}{truncated})
+	s := got[0].(string)
+	if strings.Contains(s, opaque) {
+		t.Errorf("opaque token in truncated body not masked: %s", s)
+	}
+	if !strings.Contains(s, maskedToken) {
+		t.Errorf("expected masked placeholder, got: %s", s)
+	}
+}
+
+func TestFilterSRedactsTokenInMessage(t *testing.T) {
+	sf := &SanitizingFilter{}
+	msg, kv := sf.FilterS("authentication failed for "+testJWT, []interface{}{"user", "alice"})
+	if strings.Contains(msg, testJWT) {
+		t.Errorf("token in message not masked: %s", msg)
+	}
+	if !strings.Contains(msg, maskedToken) {
+		t.Errorf("expected masked placeholder in message, got: %s", msg)
+	}
+	if kv[0] != "user" || kv[1] != "alice" {
+		t.Errorf("keysAndValues unexpectedly modified: %v", kv)
+	}
+}
+
+func TestMaskTokenFieldsIsIdempotent(t *testing.T) {
+	in := `{"token":"abc"}` + maskedToken
+	got := maskTokenFields(in)
+	want := `{"token":"` + maskedToken + `"}` + maskedToken
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
