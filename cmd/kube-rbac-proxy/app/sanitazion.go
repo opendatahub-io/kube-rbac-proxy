@@ -110,20 +110,47 @@ func sanitizeString(str string) string {
 // base64url and parse as JSON objects; everything else, including ordinary
 // prose that happens to contain dots, is left untouched.
 func redactTokens(s string) string {
-	return jwtRE.ReplaceAllStringFunc(s, func(candidate string) string {
-		parts := strings.SplitN(candidate, ".", 3)
-		for _, part := range parts[:2] {
-			decoded, err := base64.RawURLEncoding.DecodeString(part)
-			if err != nil {
-				return candidate
-			}
-			var object map[string]json.RawMessage
-			if err := json.Unmarshal(decoded, &object); err != nil || object == nil {
-				return candidate
-			}
+	var out strings.Builder
+	for {
+		match := jwtRE.FindStringIndex(s)
+		if match == nil {
+			out.WriteString(s)
+			return out.String()
 		}
-		return maskedToken
-	})
+		start, end := match[0], match[1]
+		if isSignedJWT(s[start:end]) {
+			out.WriteString(s[:start])
+			out.WriteString(maskedToken)
+			s = s[end:]
+			continue
+		}
+		// Rejected candidate: resume right after its first dot, so a real
+		// JWT embedded after a dotted prefix (auth.<jwt>) is still scanned.
+		// Resuming after the whole candidate (as ReplaceAllStringFunc does)
+		// would skip it, and a JWT inside the candidate always begins right
+		// after some dot.
+		advance := start + strings.IndexByte(s[start:end], '.') + 1
+		out.WriteString(s[:advance])
+		s = s[advance:]
+	}
+}
+
+// isSignedJWT reports whether a candidate's first two segments decode as
+// base64url and parse as JSON objects, which real JWT headers and claim sets
+// always are and prose never is.
+func isSignedJWT(candidate string) bool {
+	parts := strings.SplitN(candidate, ".", 3)
+	for _, part := range parts[:2] {
+		decoded, err := base64.RawURLEncoding.DecodeString(part)
+		if err != nil {
+			return false
+		}
+		var object map[string]json.RawMessage
+		if err := json.Unmarshal(decoded, &object); err != nil || object == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // maskTokenFields masks "token" field values, covering opaque bearer tokens

@@ -185,6 +185,22 @@ func TestSanitizeStringMasksWhitespaceClaimsTokenEcho(t *testing.T) {
 	}
 }
 
+// TestRedactTokensMasksJWTAfterDottedPrefix verifies that a JWT directly
+// attached to a dotted word is masked even though the first candidate
+// (word plus token) fails validation at the word segment.
+func TestRedactTokensMasksJWTAfterDottedPrefix(t *testing.T) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"kubernetes"}`))
+	token := header + "." + claims + ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	got := redactTokens("auth." + token)
+	if strings.Contains(got, token) {
+		t.Fatalf("JWT after dotted prefix not masked: %s", got)
+	}
+	if !strings.Contains(got, maskedToken) {
+		t.Fatalf("expected masked placeholder, got: %s", got)
+	}
+}
+
 func TestSanitizingFilterMethodsShareSanitization(t *testing.T) {
 	sf := &SanitizingFilter{}
 	tokenArg := "auth error " + testJWT
