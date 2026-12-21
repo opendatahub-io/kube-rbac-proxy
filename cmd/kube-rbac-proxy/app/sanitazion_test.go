@@ -160,6 +160,31 @@ func TestRedactTokensLeavesProseUntouched(t *testing.T) {
 	}
 }
 
+// TestSanitizeStringMasksWhitespaceClaimsTokenEcho verifies that a JWT whose
+// claims segment encodes leading whitespace (RFC 7519 permits it), echoed in
+// a status-only TokenReview embedded in a larger message, is masked. The
+// body has no "token" field, so only shape-based redaction can catch it.
+func TestSanitizeStringMasksWhitespaceClaimsTokenEcho(t *testing.T) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256"}`))
+	claims := base64.RawURLEncoding.EncodeToString([]byte("\n\t {\"iss\":\"kubernetes\"}"))
+	sig := "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+	token := header + "." + claims + "." + sig
+	if strings.HasPrefix(claims, "e") {
+		t.Fatalf("test vector unexpectedly has an e-prefixed claims segment: %s", claims)
+	}
+	input := `response body: {"kind":"TokenReview","status":{"authenticated":false,"error":"rejected ` + token + `"}}`
+	got := sanitizeString(input)
+	if strings.Contains(got, token) {
+		t.Fatalf("whitespace-claims JWT not masked: %s", got)
+	}
+	if !strings.Contains(got, maskedToken) {
+		t.Fatalf("expected masked placeholder, got: %s", got)
+	}
+	if !strings.Contains(got, "response body:") {
+		t.Fatal("surrounding diagnostic content was lost")
+	}
+}
+
 func TestSanitizingFilterMethodsShareSanitization(t *testing.T) {
 	sf := &SanitizingFilter{}
 	tokenArg := "auth error " + testJWT

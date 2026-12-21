@@ -17,6 +17,7 @@ limitations under the License.
 package app
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -36,17 +37,14 @@ var tokenReviewRE = regexp.MustCompile(`"kind"\s*:\s*"TokenReview"`)
 // closing quote are still masked.
 var tokenFieldRE = regexp.MustCompile(`"token"\s*:\s*"(?:[^"\\]|\\.)*`)
 
-// jwtRE matches signed-JWT-shaped values regardless of surrounding
-// serialization: three dot-separated base64url segments. The first two
-// segments are base64url of JSON objects, so they start with "ey" (compact
-// `{"`), "ew" (whitespace after the opening brace: space encodes eyA, tab
-// ewk, LF ewo, CR ew0, permitted by RFC 7515 section 3), or are the empty
-// object "e30"/"e3..." forms; requiring those prefixes on both segments
-// keeps ordinary prose from matching (e.g. eyes-of-the-tiger.and.me). The
-// minimum length on the first segment adds further protection. The
-// empty-signature trailing-dot form matches too (the * allows the empty
-// segment).
-var jwtRE = regexp.MustCompile(`e[yw][A-Za-z0-9_-]{15,}\.e[yw3][A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
+// jwtRE matches candidate JWT-shaped values: three dot-separated base64url
+// segments (the third, the signature, may be empty). Candidates are then
+// validated by redactTokens: the first two segments must decode as
+// base64url and parse as JSON objects, which real JWT headers and claim
+// sets always are (RFC 7515 permits whitespace after the opening brace and
+// RFC 7519 permits whitespace before the claims object, so prefix checks on
+// the encoded text are insufficient) and prose never is.
+var jwtRE = regexp.MustCompile(`[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
 
 const maskedToken = "<masked>"
 
@@ -108,8 +106,24 @@ func sanitizeString(str string) string {
 
 // redactTokens masks signed-JWT-shaped values found anywhere in the string,
 // including inside indented JSON, error strings, and Go struct renderings.
+// Each candidate is masked only if its first two segments decode as
+// base64url and parse as JSON objects; everything else, including ordinary
+// prose that happens to contain dots, is left untouched.
 func redactTokens(s string) string {
-	return jwtRE.ReplaceAllString(s, maskedToken)
+	return jwtRE.ReplaceAllStringFunc(s, func(candidate string) string {
+		parts := strings.SplitN(candidate, ".", 3)
+		for _, part := range parts[:2] {
+			decoded, err := base64.RawURLEncoding.DecodeString(part)
+			if err != nil {
+				return candidate
+			}
+			var object map[string]json.RawMessage
+			if err := json.Unmarshal(decoded, &object); err != nil || object == nil {
+				return candidate
+			}
+		}
+		return maskedToken
+	})
 }
 
 // maskTokenFields masks "token" field values, covering opaque bearer tokens
