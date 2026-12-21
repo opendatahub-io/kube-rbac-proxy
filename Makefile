@@ -63,8 +63,9 @@ ifeq ($(GOARCH), amd64)
 endif
 
 manifest-push:
+	-docker manifest rm $(DOCKER_REPO):$(VERSION) 2>/dev/null
 	docker manifest create $(DOCKER_REPO):$(VERSION) $(addprefix $(DOCKER_REPO):$(VERSION)-,$(ALL_ARCH))
-	for arch in $(ALL_ARCH); do docker manifest annotate --arch $$arch $(DOCKER_REPO):$(VERSION) $(DOCKER_REPO):$(VERSION)-$$arch; done
+	for arch in $(ALL_ARCH); do docker manifest annotate --arch "$$arch" $(DOCKER_REPO):$(VERSION) $(DOCKER_REPO):$(VERSION)-"$$arch" || exit 1; done
 	docker manifest push $(DOCKER_REPO):$(VERSION)
 
 push-%:
