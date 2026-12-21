@@ -146,6 +146,20 @@ func TestSanitizeStringMasksHTMLEscapedCredentialEcho(t *testing.T) {
 	}
 }
 
+// TestRedactTokensLeavesProseUntouched verifies the segment prefixes keep
+// ordinary prose from being masked even when it resembles dotted segments.
+func TestRedactTokensLeavesProseUntouched(t *testing.T) {
+	for _, prose := range []string{
+		"eyes-of-the-tiger.and.me",
+		"service.ey-some-long-name-xyz.prod.svc",
+		"everything.incredible.awesome",
+	} {
+		if got := redactTokens(prose); got != prose {
+			t.Errorf("prose %q was masked: %s", prose, got)
+		}
+	}
+}
+
 func TestSanitizingFilterMethodsShareSanitization(t *testing.T) {
 	sf := &SanitizingFilter{}
 	tokenArg := "auth error " + testJWT

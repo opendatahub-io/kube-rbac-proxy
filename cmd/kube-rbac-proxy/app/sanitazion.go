@@ -37,15 +37,16 @@ var tokenReviewRE = regexp.MustCompile(`"kind"\s*:\s*"TokenReview"`)
 var tokenFieldRE = regexp.MustCompile(`"token"\s*:\s*"(?:[^"\\]|\\.)*`)
 
 // jwtRE matches signed-JWT-shaped values regardless of surrounding
-// serialization: three dot-separated base64url segments where the first two
-// are substantial. The "e[yw]" prefix covers compact JSON headers ("eyJ...",
-// base64 of `{"`) and headers with whitespace after the opening brace
-// (e.g. "eyAi..." for space, "ewk..."/"ewo..."/"ew0..." for tab, LF, CR,
-// permitted by RFC 7515 section 3 — the second encoded character is fully
-// determined by the byte after `{`); the minimum length on the first segment
-// keeps ordinary text from matching. The empty-signature trailing-dot form
-// matches too (the * allows the empty segment).
-var jwtRE = regexp.MustCompile(`e[yw][A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]*`)
+// serialization: three dot-separated base64url segments. The first two
+// segments are base64url of JSON objects, so they start with "ey" (compact
+// `{"`), "ew" (whitespace after the opening brace: space encodes eyA, tab
+// ewk, LF ewo, CR ew0, permitted by RFC 7515 section 3), or are the empty
+// object "e30"/"e3..." forms; requiring those prefixes on both segments
+// keeps ordinary prose from matching (e.g. eyes-of-the-tiger.and.me). The
+// minimum length on the first segment adds further protection. The
+// empty-signature trailing-dot form matches too (the * allows the empty
+// segment).
+var jwtRE = regexp.MustCompile(`e[yw][A-Za-z0-9_-]{15,}\.e[yw3][A-Za-z0-9_-]+\.[A-Za-z0-9_-]*`)
 
 const maskedToken = "<masked>"
 
